@@ -255,6 +255,10 @@ class Index():
         print("Starting indexing...")
         yield 0.0
 
+        # cached phrases to look for in the documents indexed below, so the query cache
+        # can be updated from just those documents in step 4
+        cached_phrase_matcher = self._start_query_cache_tracking()
+
         ## --- index the documents (builds the fragmented shards) ---
 
         # count number of documents to be indexed so we can calculate progress
@@ -290,6 +294,13 @@ class Index():
                 for doc_row in batch:
                     doc = Document(pmid=doc_row[0], pub_year=doc_row[1], title=doc_row[2], abstract=doc_row[3], origin=doc_row[4])
                     util.index_document(doc, index_update)
+
+                    # record this document and the cached phrases it contains. committed with
+                    # the batch below, so a crashed run can be resumed without losing them
+                    if cached_phrase_matcher:
+                        self._idx_cursor.execute('''INSERT OR IGNORE INTO query_cache_delta_docs (pmid) VALUES (?)''', (doc.pmid,))
+                        for phrase in _find_cached_phrases(doc, cached_phrase_matcher):
+                            self._idx_cursor.execute('''INSERT OR IGNORE INTO query_cache_delta_matches (term, pmid) VALUES (?, ?)''', (phrase, doc.pmid))
 
                 shard_to_ngrams = dict[str, list[str]]()
                 for ngram in index_update:
@@ -490,12 +501,38 @@ class Index():
         rows = self._idx_cursor.fetchall()
         cached_terms = [row[0] for row in rows]
 
-        self._idx_cursor.execute('''DELETE FROM query_cache''')
-        self._index.commit()
+        # a phrase that was looked for in every document indexed since its result was cached
+        # only needs updating for those documents: (old result - changed docs) | matches.
+        # this costs about the same however big the index is. any other cached phrase
+        # (cached while a crashed run was unfinished) is searched again in the whole index.
+        self._idx_cursor.execute('''SELECT term FROM query_cache_delta_terms''')
+        tracked_terms = {row[0] for row in self._idx_cursor.fetchall()}
+        updatable_terms = [term for term in cached_terms if term in tracked_terms]
+        terms_to_research = [term for term in cached_terms if term not in tracked_terms]
 
-        self.prep_for_search(cached_terms)
         terms_refreshed = 0
-        for cached_term in cached_terms:
+        if updatable_terms:
+            self._idx_cursor.execute('''SELECT pmid FROM query_cache_delta_docs ORDER BY pmid''')
+            changed_pmids = np.fromiter((row[0] for row in self._idx_cursor), dtype=np.int64)
+
+            for term in updatable_terms:
+                if not self._update_cached_phrase(term, changed_pmids):
+                    terms_to_research.append(term) # unreadable entry; search it again instead
+                    continue
+
+                terms_refreshed += 1
+                if terms_refreshed % 1000 == 0:
+                    self._index.commit()
+                progress = (terms_refreshed / cached_term_count) * 0.25 + 0.75
+                yield progress
+            self._index.commit()
+
+        if terms_to_research:
+            self._idx_cursor.executemany('''DELETE FROM query_cache WHERE term = ?''', [(term,) for term in terms_to_research])
+            self._index.commit()
+
+        self.prep_for_search(terms_to_research)
+        for cached_term in terms_to_research:
             self.search_documents(cached_term)
 
             # we don't need to cache the term in memory, just on disk
@@ -504,6 +541,9 @@ class Index():
             terms_refreshed += 1
             progress = (terms_refreshed / cached_term_count) * 0.25 + 0.75
             yield progress
+
+        # every cached phrase is now up to date
+        self._clear_query_cache_tracking()
 
         # step 4 of 4 complete
         print("Indexing complete.")
@@ -911,6 +951,70 @@ class Index():
         tables.sort()
         return tables
 
+    def _start_query_cache_tracking(self) -> dict[tuple[str, str], list[tuple[str, tuple[str, ...]]]]:
+        """Decide which cached phrases to look for in the documents this run indexes, and
+        return them keyed by their first two tokens (see _find_cached_phrases).
+
+        Three tables hold this between steps 1 and 4 (and across a crash):
+        - query_cache_delta_terms: the cached phrases being looked for
+        - query_cache_delta_docs: PMIDs indexed since tracking started
+        - query_cache_delta_matches: (phrase, PMID) for each tracked phrase found in one of them
+        A fresh run tracks every phrase in the cache. A run resuming a crashed one keeps the
+        phrases it was tracking: a phrase cached since then was not looked for in the
+        documents already recorded, so it is searched again in the whole index instead.
+        If a crashed run indexed documents without tracking (fragmented shards are left
+        but no documents were recorded), nothing is tracked and every phrase is searched again."""
+        self._idx_cursor.execute('''CREATE TABLE IF NOT EXISTS query_cache_delta_terms (term TEXT PRIMARY KEY)''')
+        self._idx_cursor.execute('''CREATE TABLE IF NOT EXISTS query_cache_delta_docs (pmid INTEGER PRIMARY KEY)''')
+        self._idx_cursor.execute('''CREATE TABLE IF NOT EXISTS query_cache_delta_matches (term TEXT, pmid INTEGER, PRIMARY KEY (term, pmid))''')
+
+        self._idx_cursor.execute('''SELECT 1 FROM query_cache_delta_docs LIMIT 1''')
+        is_resuming = self._idx_cursor.fetchone() is not None
+        if not is_resuming:
+            self._idx_cursor.execute('''DELETE FROM query_cache_delta_terms''')
+            self._idx_cursor.execute('''DELETE FROM query_cache_delta_matches''')
+            if not self.is_indexing_in_progress():
+                self._idx_cursor.execute('''INSERT INTO query_cache_delta_terms (term) SELECT term FROM query_cache''')
+        self._index.commit()
+
+        self._idx_cursor.execute('''SELECT term FROM query_cache_delta_terms''')
+        matcher = dict[tuple[str, str], list[tuple[str, tuple[str, ...]]]]()
+        for (term,) in self._idx_cursor.fetchall():
+            tokens = tuple(term.split(" "))
+            if len(tokens) < 3:
+                continue # only phrases of 3+ tokens are cached
+            matcher.setdefault(tokens[:2], []).append((term, tokens))
+        return matcher
+
+    def _update_cached_phrase(self, term: str, changed_pmids: np.ndarray) -> bool:
+        """Update one cached phrase's PMIDs for the documents indexed this run (sorted
+        changed_pmids). Returns False if the cached entry can't be read."""
+        self._idx_cursor.execute('''SELECT data FROM query_cache WHERE term = ?''', (term,))
+        row = self._idx_cursor.fetchone()
+        try:
+            cached_pmids = _msgpack_load(row[0])
+        except Exception:
+            return False
+
+        # drop the changed documents: each one's current text is matched below
+        old = np.fromiter(cached_pmids, dtype=np.int64, count=len(cached_pmids))
+        if len(old) and len(changed_pmids):
+            positions = np.minimum(np.searchsorted(changed_pmids, old), len(changed_pmids) - 1)
+            old = old[changed_pmids[positions] != old]
+        pmids = set(old.tolist())
+
+        self._idx_cursor.execute('''SELECT pmid FROM query_cache_delta_matches WHERE term = ?''', (term,))
+        pmids.update(row[0] for row in self._idx_cursor.fetchall())
+
+        self._idx_cursor.execute('''UPDATE query_cache SET data = ? WHERE term = ?''', (_msgpack_dump(pmids), term))
+        return True
+
+    def _clear_query_cache_tracking(self) -> None:
+        self._idx_cursor.execute('''DELETE FROM query_cache_delta_terms''')
+        self._idx_cursor.execute('''DELETE FROM query_cache_delta_docs''')
+        self._idx_cursor.execute('''DELETE FROM query_cache_delta_matches''')
+        self._index.commit()
+
     def _search_index(self, subterm: str) -> set[int]:
         gram_n = util.get_ngram_n(subterm)
 
@@ -1178,6 +1282,22 @@ def _evaluate_composite_term(composite_term: str, pmids: dict[str, set[int]]) ->
         print(f"Error evaluating composite term '{composite_term}': {e}")
         return set()
     
+def _find_cached_phrases(doc: Document, matcher: dict[tuple[str, str], list[tuple[str, tuple[str, ...]]]]) -> set[str]:
+    """The cached phrases (from _start_query_cache_tracking) that occur in a document.
+    Tokenized the same way as indexing, and like search, a phrase never spans the title
+    and abstract."""
+    found = set[str]()
+    for text in (doc.title or "", doc.abstract or ""):
+        tokens = util.tokenize_text(text)
+        for i in range(len(tokens) - 2):
+            candidates = matcher.get((tokens[i], tokens[i + 1]))
+            if not candidates:
+                continue
+            for term, phrase_tokens in candidates:
+                if tuple(tokens[i:i + len(phrase_tokens)]) == phrase_tokens:
+                    found.add(term)
+    return found
+
 def _msgpack_load(data: bytes) -> set[int] | dict[int, list[int]]:
     decoded = msgpack.loads(data, strict_map_key=False)
     if isinstance(decoded, list):
