@@ -117,6 +117,10 @@ def index_document(doc: Document, index: dict) -> None:
             loc = i + j + 2
             _place_ngram(ngram, loc, doc.pmid, index)
 
+def tokenize_text(text: str) -> list[str]:
+    """Split document text into tokens, exactly as indexing does."""
+    return _tokenize_text(text, keep_logical_operators=False)
+
 def _tokenize_text(text: str, keep_logical_operators: bool) -> list[str]:
     """Split text into a list of words (tokens)."""
     # underscore counts as a 'word character' in regex but not in our search system.
