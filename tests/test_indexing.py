@@ -230,6 +230,52 @@ def test_disk_cache(temp_dir: str):
     _delete_temp_dir(temp_dir)
 
 
+def test_revised_documents_match_fresh_index(temp_dir: str, monkeypatch):
+    """Revised documents that drop the same n-grams (so one n-gram loses several PMIDs at once),
+    indexed in batches smaller than the number of revisions, give the same index as indexing
+    the final versions from scratch."""
+    import random
+    import src.indexing.index as index_mod
+    _delete_temp_dir(temp_dir)
+    rng = random.Random(3)
+    words = ["cancer", "of", "the", "cervix", "cell", "growth", "in", "patients"]
+    def text(n):
+        return " ".join(rng.choice(words) for _ in range(n))
+
+    old = [Document(pmid=p, pub_year=2020, title=text(5), abstract=text(40), origin="a.xml.gz") for p in range(1, 61)]
+    new = [Document(pmid=p, pub_year=2021, title=text(5), abstract=text(40), origin="b.xml.gz") for p in range(1, 41)]
+    final = new + old[40:]
+
+    incremental = Index(os.path.join(temp_dir, "incremental"))
+    incremental.add_or_update_documents(old)
+    for _ in incremental.index_documents():
+        pass
+    incremental.add_or_update_documents(new)
+    monkeypatch.setattr(index_mod, "VERSION_CONFLICT_BATCH_SIZE", 7)  # 40 revisions -> 6 batches
+    for _ in incremental.index_documents():
+        pass
+
+    fresh = Index(os.path.join(temp_dir, "fresh"))
+    fresh.add_or_update_documents(final)
+    for _ in fresh.index_documents():
+        pass
+
+    def all_ngram_data(idx):
+        out = {}
+        for shard in idx._get_tables("shard_%"):
+            for ngram, data in idx._index.execute(f"SELECT ngram, data FROM {shard}"):
+                decoded = index_mod._msgpack_load(data)
+                merged = out.setdefault(ngram, set() if isinstance(decoded, set) else {})
+                merged.update(decoded)
+        return {ngram: data for ngram, data in out.items() if data}
+
+    assert all_ngram_data(incremental) == all_ngram_data(fresh)
+    for phrase in ["cancer of the", "the cervix", "patients", "growth in patients"]:
+        assert incremental.search_documents(phrase) == fresh.search_documents(phrase)
+    incremental.close()
+    fresh.close()
+    _delete_temp_dir(temp_dir)
+
 def _delete_temp_dir(temp_dir: str):
     if os.path.exists(temp_dir):
         for root, dirs, files in os.walk(temp_dir, topdown=False):
