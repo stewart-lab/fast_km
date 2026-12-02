@@ -1,4 +1,5 @@
 import os
+import msgpack
 import pytest
 import src.indexing.indexing_util as util
 from src.documents.document import Document
@@ -291,6 +292,11 @@ def test_query_cache_updated_from_changed_documents(temp_dir: str):
         idx.search_documents(phrase)
         idx.delete_term_from_memory(phrase)
     assert set(_cached_entries(idx)) == phrases
+
+    # older versions also cached two-word terms, which search never reads. refreshing the
+    # whole cache dropped them, and so must updating it
+    idx._idx_cursor.execute("INSERT INTO query_cache (term, data) VALUES (?, ?)", ("unread pair", msgpack.packb([1, 2])))
+    idx._index.commit()
 
     # new documents, and new versions of existing ones (which can gain or lose a phrase)
     corpus.add(idx, range(301, 401))

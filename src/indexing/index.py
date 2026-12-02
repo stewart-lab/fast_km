@@ -487,6 +487,13 @@ class Index():
 
         ## --- update disk cache ---
 
+        # search only reads cached terms of 3+ words (search_documents). older versions also
+        # cached shorter ones; refreshing the whole cache dropped them, so drop them here too
+        self._idx_cursor.execute("SELECT term FROM query_cache")
+        unread_terms = [(term,) for (term,) in self._idx_cursor.fetchall() if util.get_ngram_n(term) < 3]
+        self._idx_cursor.executemany("DELETE FROM query_cache WHERE term = ?", unread_terms)
+        self._index.commit()
+
         # count terms in the disk cache, this is used to estimate how long the cache refresh will take
         self._idx_cursor.execute('''SELECT COUNT(term) FROM query_cache''')
         rows = self._idx_cursor.fetchone()
