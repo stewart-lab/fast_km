@@ -626,30 +626,31 @@ class Index():
         """Given a set of PMIDs, return the subset that fall within the specified year range"""
         if start_year <= MIN_CENSOR_YEAR and end_year >= MAX_CENSOR_YEAR:
             return pmids
+        if not pmids:
+            return set()
 
-        self.count_documents(start_year, end_year) # builds PMID set for this year range
-        year_pmids = self._term_cache[(start_year, end_year)]
-        censored_pmids = (pmids & year_pmids)
-        return censored_pmids
+        # look up the years of just these PMIDs, rather than building the set of every PMID in
+        # the range (tens of millions) to intersect with
+        candidates = np.fromiter(pmids, dtype=np.int64, count=len(pmids))
+        candidates = candidates[candidates < self.pmid_to_pub_year.size]  # PMIDs past the array have no year
+        years = self.pmid_to_pub_year[candidates]
+        return set(candidates[(years >= start_year) & (years <= end_year)].tolist())
 
     def count_documents(self, start_year: int = MIN_CENSOR_YEAR, end_year: int = MAX_CENSOR_YEAR) -> int:
         """Count total documents in the index with optional year filtering"""
         if start_year <= MIN_CENSOR_YEAR and end_year >= MAX_CENSOR_YEAR:
             return self.n_documents
 
-        # check cache first if the year range data is already computed
+        # check cache first if the year range data is already computed (the count is cached, under
+        # the year range, rather than the set of PMIDs: only the count is needed)
         year_tuple = (start_year, end_year)
         if year_tuple in self._term_cache:
-            pmid_set = self._term_cache[year_tuple]
-            return len(pmid_set)
+            return self._term_cache[year_tuple]
 
         year_mask = (self.pmid_to_pub_year >= start_year) & (self.pmid_to_pub_year <= end_year)
-        pmid_set = set(int(pmid) for pmid in np.flatnonzero(year_mask))
-    
-        # cache the pmid set
-        self._term_cache[year_tuple] = pmid_set
-
-        return len(pmid_set)
+        n_documents = int(np.count_nonzero(year_mask))
+        self._term_cache[year_tuple] = n_documents
+        return n_documents
 
     def delete_all_documents(self) -> None:
         """Delete all documents in the index"""
