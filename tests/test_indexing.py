@@ -230,10 +230,29 @@ def test_disk_cache(temp_dir: str):
     _delete_temp_dir(temp_dir)
 
 
+def test_row_may_contain():
+    """The byte check never misses a PMID that is in the row."""
+    import random
+    import src.indexing.index as index_mod
+    rng = random.Random(5)
+    for _ in range(300):
+        pmids = rng.sample(range(1, 45_000_000), rng.randint(1, 300))
+        if rng.random() < 0.5:
+            data = set(pmids)
+        else:
+            data = {p: sorted(rng.sample(range(0, 70_000), rng.randint(1, 5))) for p in pmids}
+        row = index_mod._msgpack_dump(data)
+        present = set(rng.sample(pmids, rng.randint(1, min(5, len(pmids)))))
+        absent = {rng.randrange(1, 45_000_000) for _ in range(5)} - set(pmids)
+        assert index_mod._row_may_contain(row, present)
+        assert index_mod._row_may_contain(row, present | absent)
+    # small PMIDs are encoded differently; the check doesn't rule them out
+    assert index_mod._row_may_contain(index_mod._msgpack_dump({5, 70_000}), {12})
+
 def test_revised_documents_match_fresh_index(temp_dir: str, monkeypatch):
     """Revised documents that drop the same n-grams (so one n-gram loses several PMIDs at once),
     indexed in batches smaller than the number of revisions, give the same index as indexing
-    the final versions from scratch."""
+    the final versions from scratch. PMIDs are real-sized, so the byte check on rows is used."""
     import random
     import src.indexing.index as index_mod
     _delete_temp_dir(temp_dir)
@@ -242,8 +261,8 @@ def test_revised_documents_match_fresh_index(temp_dir: str, monkeypatch):
     def text(n):
         return " ".join(rng.choice(words) for _ in range(n))
 
-    old = [Document(pmid=p, pub_year=2020, title=text(5), abstract=text(40), origin="a.xml.gz") for p in range(1, 61)]
-    new = [Document(pmid=p, pub_year=2021, title=text(5), abstract=text(40), origin="b.xml.gz") for p in range(1, 41)]
+    old = [Document(pmid=40_000_000 + p, pub_year=2020, title=text(5), abstract=text(40), origin="a.xml.gz") for p in range(1, 61)]
+    new = [Document(pmid=40_000_000 + p, pub_year=2021, title=text(5), abstract=text(40), origin="b.xml.gz") for p in range(1, 41)]
     final = new + old[40:]
 
     incremental = Index(os.path.join(temp_dir, "incremental"))

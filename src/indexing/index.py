@@ -12,8 +12,9 @@ from src.documents.document import Document
 import src.indexing.indexing_util as util
 import src.global_vars as gvars
 
-# revised documents whose old n-grams are deleted together (see index_documents, step 2)
-VERSION_CONFLICT_BATCH_SIZE = 5000
+# revised documents whose old n-grams are deleted together (see index_documents, step 2).
+# a weekly update has ~20k; the cap only bounds memory for a much larger re-ingest.
+VERSION_CONFLICT_BATCH_SIZE = 50_000
 
 MIN_CENSOR_YEAR = gvars.MIN_CENSOR_YEAR
 MAX_CENSOR_YEAR = gvars.MAX_CENSOR_YEAR
@@ -375,9 +376,9 @@ class Index():
 
 
         # the old versions' n-grams are deleted in batches of documents. within a batch, each
-        # n-gram is loaded and rewritten once, however many documents dropped it: a common
-        # n-gram ('of the') is hundreds of MB, and rewriting it once per document was most of
-        # the time indexing took.
+        # n-gram is loaded once, however many documents dropped it, and only rows that hold one
+        # of its PMIDs are decoded and rewritten: a common n-gram ('of the') is hundreds of MB,
+        # and decoding it once per document was most of the time indexing took.
         conflict_pmids = list(pmids_to_reindex.keys())
         batch_size = VERSION_CONFLICT_BATCH_SIZE
         cursor = self._corpus.cursor()
@@ -967,6 +968,10 @@ class Index():
         shard = _ngram_to_shard_name(ngram)
         self._idx_cursor.execute(f'''SELECT uuid, data FROM {shard} WHERE ngram = ?''', (ngram,))
         for row_uuid, data in self._idx_cursor.fetchall():
+            # most rows of a common n-gram hold none of the PMIDs; checking the bytes is far
+            # cheaper than decoding the row
+            if not _row_may_contain(data, pmids):
+                continue
             decoded = _msgpack_load(data)
             in_row = pmids.intersection(decoded)
             if not in_row:
@@ -1172,6 +1177,18 @@ def _evaluate_composite_term(composite_term: str, pmids: dict[str, set[int]]) ->
         print(f"Error evaluating composite term '{composite_term}': {e}")
         return set()
     
+def _row_may_contain(data: bytes, pmids: set[int]) -> bool:
+    """False only if none of the PMIDs is a key in this msgpack-encoded row. msgpack writes an
+    integer key 0x10000 <= pmid < 2**32 as 0xce followed by its 4 big-endian bytes, so if the row
+    has one of the PMIDs, its bytes contain that sequence. Other bytes can match by chance, which
+    only means the row is decoded."""
+    if min(pmids) < 0x10000 or max(pmids) >= 2**32:
+        return True  # encoded differently: decode the row to find out
+    row = np.frombuffer(data, dtype=np.uint8)
+    at = np.flatnonzero(row[:-4] == 0xce) + 1
+    candidates = (row[at].astype(np.uint32) << 24) | (row[at + 1].astype(np.uint32) << 16) | (row[at + 2].astype(np.uint32) << 8) | row[at + 3]
+    return bool(np.isin(candidates, np.fromiter(pmids, dtype=np.uint32, count=len(pmids))).any())
+
 def _msgpack_load(data: bytes) -> set[int] | dict[int, list[int]]:
     decoded = msgpack.loads(data, strict_map_key=False)
     if isinstance(decoded, list):
