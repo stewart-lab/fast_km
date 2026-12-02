@@ -249,10 +249,12 @@ def test_row_may_contain():
     # small PMIDs are encoded differently; the check doesn't rule them out
     assert index_mod._row_may_contain(index_mod._msgpack_dump({5, 70_000}), {12})
 
-def test_revised_documents_match_fresh_index(temp_dir: str, monkeypatch):
+@pytest.mark.parametrize("max_row_bytes", [1_000_000, 64])  # 64: most n-grams span several rows
+def test_revised_documents_match_fresh_index(temp_dir: str, monkeypatch, max_row_bytes: int):
     """Revised documents that drop the same n-grams (so one n-gram loses several PMIDs at once),
     indexed in batches smaller than the number of revisions, give the same index as indexing
-    the final versions from scratch. PMIDs are real-sized, so the byte check on rows is used."""
+    the final versions from scratch. PMIDs are real-sized, so the byte check on rows is used.
+    With small rows, revisions leave duplicates for defragmentation's integrity check to fix."""
     import random
     import src.indexing.index as index_mod
     _delete_temp_dir(temp_dir)
@@ -265,6 +267,7 @@ def test_revised_documents_match_fresh_index(temp_dir: str, monkeypatch):
     new = [Document(pmid=40_000_000 + p, pub_year=2021, title=text(5), abstract=text(40), origin="b.xml.gz") for p in range(1, 41)]
     final = new + old[40:]
 
+    monkeypatch.setattr(index_mod, "MAX_ROW_BYTES", max_row_bytes)
     incremental = Index(os.path.join(temp_dir, "incremental"))
     incremental.add_or_update_documents(old)
     for _ in incremental.index_documents():
@@ -285,6 +288,7 @@ def test_revised_documents_match_fresh_index(temp_dir: str, monkeypatch):
             for ngram, data in idx._index.execute(f"SELECT ngram, data FROM {shard}"):
                 decoded = index_mod._msgpack_load(data)
                 merged = out.setdefault(ngram, set() if isinstance(decoded, set) else {})
+                assert not set(decoded) & set(merged), f"a PMID is in two rows of {ngram!r}"
                 merged.update(decoded)
         return {ngram: data for ngram, data in out.items() if data}
 

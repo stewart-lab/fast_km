@@ -16,6 +16,9 @@ import src.global_vars as gvars
 # a weekly update has ~20k; the cap only bounds memory for a much larger re-ingest.
 VERSION_CONFLICT_BATCH_SIZE = 50_000
 
+# a shard row that is full; new data for its n-gram goes into another row
+MAX_ROW_BYTES = 1_000_000
+
 MIN_CENSOR_YEAR = gvars.MIN_CENSOR_YEAR
 MAX_CENSOR_YEAR = gvars.MAX_CENSOR_YEAR
 
@@ -987,7 +990,7 @@ class Index():
         shard = fragmented_shard.replace('fragmented_', '')
         fragment_cursor = self._index.cursor()
         shard_cursor = self._index.cursor()
-        max_row_bytes = 1_000_000
+        max_row_bytes = MAX_ROW_BYTES
         
         from itertools import groupby
 
@@ -1017,9 +1020,12 @@ class Index():
             defragmented_row_data = set() if gram_n == 1 else dict()
             defragmented_row_size = 0
             defragmented_row_uuid = str(uuid.uuid4()) if not existing_uuid else existing_uuid
+            incoming_pmids = set[int]()  # PMIDs in the fragments (not the active row)
             for i, fragment_row in enumerate(fragment_rows):
                 encoded_fragment = fragment_row[2]
                 decoded_fragment = _msgpack_load(encoded_fragment)
+                if not (active_shard_row and i == 0):
+                    incoming_pmids.update(decoded_fragment)
                 defragmented_row_data.update(decoded_fragment)
                 defragmented_row_size += len(encoded_fragment)
 
@@ -1050,19 +1056,20 @@ class Index():
 
             # each PMID should only be observed once.
             # if it is observed >1 time, we need to figure out which version is correct.
-            pmid_counts = dict[int, int]()
+            # the rows just written hold each incoming PMID once, and the other rows were
+            # consistent before this merge, so a duplicate is an incoming PMID that another row
+            # also holds (e.g. a revised document's n-gram that its old version had too). only
+            # rows whose bytes can hold an incoming PMID are decoded: a common n-gram has many
+            # rows, and decoding all of them for every merge was much of the time this step took.
+            written_uuids = {defragmented_row[0] for defragmented_row in defragmented_rows}
             shard_cursor.execute(f'''SELECT * FROM {shard} WHERE ngram = ?''', (ngram,))
             rows = shard_cursor.fetchall()
+            duplicate_pmids = set[int]()
             for row in rows:
-                data = row[2]
-                decoded = _msgpack_load(data)
+                if row[0] in written_uuids or not incoming_pmids or not _row_may_contain(row[2], incoming_pmids):
+                    continue
+                duplicate_pmids.update(incoming_pmids.intersection(_msgpack_load(row[2])))
 
-                for pmid in decoded:
-                    if pmid not in pmid_counts:
-                        pmid_counts[pmid] = 0
-                    pmid_counts[pmid] += 1
-
-            duplicate_pmids = [pmid for pmid, count in pmid_counts.items() if count > 1]
             if not duplicate_pmids:
                 # data integrity for this n-gram is OK, no duplicate PMIDs found
                 continue
@@ -1074,6 +1081,8 @@ class Index():
                 data = row[2]
                 size = row[3]
 
+                if not _row_may_contain(data, duplicate_pmids):
+                    continue
                 decoded = _msgpack_load(data)
                 is_updated_row = False
 
