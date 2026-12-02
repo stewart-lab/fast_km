@@ -230,6 +230,24 @@ def test_disk_cache(temp_dir: str):
     _delete_temp_dir(temp_dir)
 
 
+def test_year_censoring_matches_brute_force():
+    import random
+    import numpy as np
+    from src.global_vars import MAX_CENSOR_YEAR, MIN_CENSOR_YEAR
+    rng = random.Random(9)
+    idx = Index.__new__(Index)
+    idx._term_cache = {}
+    idx.pmid_to_pub_year = np.array([0] + [rng.choice([0, 1950, 1990, 2000, 2010, 2020]) for _ in range(5000)], dtype=np.uint16)
+    idx.n_documents = int(np.count_nonzero(idx.pmid_to_pub_year))
+    for start, end in [(1990, 2010), (2000, 2000), (MIN_CENSOR_YEAR, 2015), (2011, MAX_CENSOR_YEAR), (2030, 2040)]:
+        in_range = {p for p in range(idx.pmid_to_pub_year.size) if start <= idx.pmid_to_pub_year[p] <= end}
+        assert idx.count_documents(start, end) == len(in_range)
+        assert idx.count_documents(start, end) == len(in_range)  # cached
+        pmids = set(rng.sample(range(1, 5001), 800)) | {6000, 7000}  # PMIDs past the array have no year
+        assert idx.date_censor_pmids(pmids, start, end) == pmids & in_range
+        assert idx.date_censor_pmids(set(), start, end) == set()
+    assert idx.count_documents() == idx.n_documents
+
 def _delete_temp_dir(temp_dir: str):
     if os.path.exists(temp_dir):
         for root, dirs, files in os.walk(temp_dir, topdown=False):
