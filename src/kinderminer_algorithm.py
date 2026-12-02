@@ -1,4 +1,5 @@
 import math
+import numpy as np
 import scipy.stats
 from src.global_vars import MAX_CENSOR_YEAR, MIN_CENSOR_YEAR
 from src.indexing.index import Index
@@ -14,7 +15,8 @@ def kinderminer_search(
         top_n_articles_most_cited: int = 0,
         top_n_articles_most_recent: int = 10, 
         top_n_articles_highest_impact_factor: int = 0,
-        scoring: str = 'fet'
+        scoring: str = 'fet',
+        score_ab: bool = True,
     ) -> dict:
     """"""
     # validate input
@@ -41,9 +43,12 @@ def kinderminer_search(
     
     # statistical testing and scoring
     if a_term and b_term:
-        ab_pvalue = _compute_pvalue(ab_table, scoring)
-        ab_sort_ratio = _compute_sort_ratio(ab_table)
-        ab_prediction_score = _compute_prediction_score(ab_pvalue, ab_sort_ratio)
+        if score_ab:
+            ab_pvalue = _compute_pvalue(ab_table, scoring)
+            ab_sort_ratio = _compute_sort_ratio(ab_table)
+            ab_prediction_score = _compute_prediction_score(ab_pvalue, ab_sort_ratio)
+        else:
+            ab_pvalue = ab_sort_ratio = ab_prediction_score = None  # filled in by score_ab_results
         result['ab_sort_ratio'] = ab_sort_ratio
         result['ab_pred_score'] = ab_prediction_score
         result['ab_pvalue'] = ab_pvalue
@@ -105,6 +110,37 @@ def kinderminer_search(
             result['ac_pmid_intersection'] = list(top_n_ac_pmids)
 
     return result
+
+def score_ab_results(results: list[dict], scoring: str = 'fet') -> None:
+    """Fill in the A-B p-value, sort ratio and prediction score of results from
+    kinderminer_search(..., score_ab=False). For Fisher's exact test the p-values are computed
+    in one vectorized call: scipy.stats.fisher_exact costs ~130 us per table, mostly overhead,
+    which was a third of a job with 17,544 B terms."""
+    tables = [_table_from_counts(r['ab_count'], r['a_count'], r['b_count'], r['total_count']) for r in results]
+    if scoring == 'fet':
+        pvalues = _fisher_exact_greater(tables)
+    else:
+        pvalues = [_compute_pvalue(table, scoring) for table in tables]
+    for result, table, pvalue in zip(results, tables, pvalues):
+        result['ab_sort_ratio'] = _compute_sort_ratio(table)
+        result['ab_pvalue'] = float(pvalue)
+        result['ab_pred_score'] = _compute_prediction_score(result['ab_pvalue'], result['ab_sort_ratio'])
+
+def _table_from_counts(ab_count: int, a_count: int, b_count: int, total_n: int) -> list[list[int]]:
+    return [[ab_count, a_count - ab_count],
+            [b_count - ab_count, total_n - a_count - b_count + ab_count]]
+
+def _fisher_exact_greater(tables: list[list[list[int]]]) -> list[float]:
+    """One-sided ('greater') Fisher's exact test p-values, as _fisher_exact computes them one at
+    a time: the hypergeometric probability of at least the observed A-B count, given the row
+    and column totals. A table scipy.stats.fisher_exact rejects (a negative cell) gets 1.0."""
+    if not tables:
+        return []
+    t = np.array(tables, dtype=np.int64).reshape(-1, 4)
+    a, b, c, d = t[:, 0], t[:, 1], t[:, 2], t[:, 3]
+    pvalues = scipy.stats.hypergeom.sf(a - 1, a + b + c + d, a + b, a + c)
+    invalid = (t < 0).any(axis=1) | np.isnan(pvalues)
+    return np.where(invalid, 1.0, np.minimum(pvalues, 1.0)).tolist()
 
 def _get_contingency_table(a_term_set: set, b_term_set: set, total_n: int) -> list[list[int]]:
     """Populates the table for the Fisher's exact test"""

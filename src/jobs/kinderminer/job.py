@@ -32,6 +32,7 @@ def run_kinderminer_job(params: KinderMinerJobParams) -> list[dict]:
                 top_n_articles_most_recent=params.top_n_articles_most_recent,
                 top_n_articles_highest_impact_factor=params.top_n_articles_highest_impact_factor,
                 scoring=params.scoring,
+                score_ab=kg is not None,
             )
 
             if kg and result['ab_pvalue'] <= params.rel_pvalue_cutoff:
@@ -42,6 +43,8 @@ def run_kinderminer_job(params: KinderMinerJobParams) -> list[dict]:
 
         idx.delete_term_from_memory(b_term)
 
+    if kg is None:
+        km.score_ab_results(results, params.scoring)  # all at once, far faster than per pair
     results.sort(key=lambda ab: ab['ab_pred_score'], reverse=True)
 
     if kg:
@@ -83,6 +86,7 @@ def _run_paired_km(params: KinderMinerJobParams) -> list[dict]:
             top_n_articles_most_recent=params.top_n_articles_most_recent,
             top_n_articles_highest_impact_factor=params.top_n_articles_highest_impact_factor,
             scoring=params.scoring,
+            score_ab=kg is not None,
         )
 
         if kg and result['ab_pvalue'] <= params.rel_pvalue_cutoff:
@@ -96,6 +100,8 @@ def _run_paired_km(params: KinderMinerJobParams) -> list[dict]:
         if b_term not in repeat_terms:
             idx.delete_term_from_memory(b_term)
 
+    if kg is None:
+        km.score_ab_results(results, params.scoring)  # all at once, far faster than per pair
     results.sort(key=lambda ab: ab['ab_pred_score'], reverse=True)
 
     if kg:
