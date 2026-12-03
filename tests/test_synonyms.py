@@ -247,6 +247,31 @@ def test_hyphenated_names(data_dir: str):
     assert synonyms.get_variants("IS2", data_dir) == ["is2"]
     assert synonyms.get_variants("stage4", data_dir) == ["stage4"]
 
+def test_gene_aliases_are_not_split(data_dir: str):
+    # HGNC writes TCF15's aliases as 'EC2' and 'PART5'. split, they match ordinary text ('EC 2',
+    # 'part 5'); on real data such splits mostly did. official symbols are still split
+    # ('TCF15' -> 'tcf 15'), so is what the user typed, and aliases are still joined
+    # ('Ki-67' -> 'ki67'), since a single token can't match running text.
+    synonyms.save_synonym_table(data_dir, 9999, [["TCF15", "transcription factor 15", "EC2", "PART5", "Ki-67"]],
+                                gene_symbols=["TCF15"], gene_aliases=["EC2", "PART5", "Ki-67"])
+    synonyms._synonym_cache.clear()
+
+    variants = synonyms.get_variants("TCF15", data_dir)
+    assert {"tcf15", "tcf 15", "ec2", "part5", "ki 67", "ki67"} <= set(variants)
+    assert "ec 2" not in variants
+    assert "part 5" not in variants
+    assert "ec 2" in synonyms.get_variants("EC2", data_dir)
+
+def test_hgnc_aliases():
+    tsv = "\n".join([
+        "hgnc_id\tsymbol\tname\tstatus\talias_symbol\tprev_symbol",
+        'HGNC:1\tTCF15\ttranscription factor 15\tApproved\t"EC2|PART5"\t"BHLHA40"',
+        # an alias that is also another gene's symbol is a symbol
+        'HGNC:2\tEC2X\tfake gene\tApproved\t"TCF15"\t',
+        'HGNC:3\tOLD1\told gene 1\tEntry Withdrawn\t"OLDALIAS1"\t',
+    ])
+    assert synonyms._hgnc_aliases(tsv) == ["EC2", "PART5"]
+
 def test_typed_acronyms_only_match_acronyms(data_dir: str):
     synonyms.save_synonym_table(data_dir, 9999, [["Id", "Ids"], ["IDS", "iduronate 2-sulfatase", "ID2S"],
                                                  ["Acquired Immunodeficiency Syndrome", "AIDS"]])
