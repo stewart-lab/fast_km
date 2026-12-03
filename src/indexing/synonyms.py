@@ -21,6 +21,8 @@ Variants come from three sources:
      aliases are only used when they look like gene identifiers: they must name a single
      gene and contain both letters and digits, and no function words. This drops aliases
      that are ordinary words once lowercased ('Ray', 'Men', 'AND-1' -> 'and 1').
+     Aliases are joined ('Ki-67' -> 'ki67') but not split into a word and a number
+     ('FIG1' -> 'fig 1'), which mostly matches ordinary text.
   3. Plural/singular inflection of the last word of each variant, unless the phrase has a
      function word in it ('cancer of the cervix'), since then the last word isn't the head noun.
   4. Abbreviations defined in the corpus itself, e.g. 'human papillomavirus (HPV)'; see abbreviations.py.
@@ -61,7 +63,7 @@ ABBREVIATIONS_FILENAME = "abbreviations.json"  # built by abbreviations.py (run 
 RELOAD_AFTER_SECONDS = 24 * 60 * 60            # workers reload the table at least this often
 RETRY_REFRESH_AFTER_SECONDS = 7 * 24 * 60 * 60  # how long to wait before retrying an out of date table's refresh
 CHECK_FILES_EVERY_SECONDS = 60                  # how often workers check whether the table files changed
-TABLE_FORMAT = 4          # bump when the stored layout changes, so old tables are rebuilt
+TABLE_FORMAT = 6          # bump when the stored layout changes, so old tables are rebuilt
 ABBREVIATIONS_FORMAT = 1  # likewise for the abbreviations table
 MIN_GENE_ALIAS_LENGTH = 3
 
@@ -314,11 +316,14 @@ def get_variants(subterm: str, data_dir: str) -> list[str]:
         acronyms = acronyms | {normalized}
         variants.extend(long for long in abbreviation[1] if long not in variants)
 
-    # plural/singular and hyphenation of each variant
+    # plural/singular and hyphenation of each variant. a gene alias isn't split into a word and a
+    # number: on real data 'FIG1' -> 'fig 1', 'PH2' -> 'ph 2' or 'TEST1' -> 'test 1' mostly matched
+    # ordinary text. joining is kept ('Ki-67' -> 'ki67'), since one token can't match running text
     expanded = []
     for variant in variants:
         expanded.append(variant)
-        others = _hyphenations(variant)
+        is_alias_split = variant != normalized and variant in table.gene_aliases and " " not in variant
+        others = [] if is_alias_split else _hyphenations(variant)
         if variant not in acronyms:
             others += _inflections(variant)
         expanded.extend(other for other in others if other not in variants and other not in expanded)
@@ -381,6 +386,8 @@ class SynonymTable:
     abbreviation_synonyms: dict[str, tuple[str, list[str]]] = dataclasses.field(default_factory=dict)
     # every mined short form -> its long forms, including ones MeSH/HGNC also define
     abbreviations_used_for: dict[str, list[str]] = dataclasses.field(default_factory=dict)
+    # HGNC aliases (not official or previous symbols), which aren't split into a word and a number
+    gene_aliases: set[str] = dataclasses.field(default_factory=set)
 
 _synonym_cache = dict[str, SynonymTable]()
 _cache_state = dict[str, tuple[tuple, float]]()  # data dir -> (table files' mtimes, time loaded)
@@ -419,6 +426,7 @@ def load_synonyms(data_dir: str) -> SynonymTable:
     table = SynonymTable(dict(), dict(), set())
     _add_groups(table, stored["groups"], stored["acronyms"])
     gene_symbols = set(stored["gene_symbols"])
+    table.gene_aliases = set(stored["gene_aliases"])
 
     # MeSH and HGNC are curated, so mined abbreviations only fill in short forms they don't define,
     # and never give a gene symbol another meaning: 'AES' (now TLE5) isn't 'adverse events' (from 'AEs')
@@ -496,7 +504,7 @@ def build_synonym_table(data_dir: str, year: int | None = None) -> None:
         print(f"Downloading {HGNC_URL}")
         with urllib.request.urlopen(HGNC_URL, timeout=300) as response:
             hgnc_tsv = response.read().decode("utf-8")
-        gene_groups, gene_symbols = _parse_hgnc_tsv(hgnc_tsv), _hgnc_symbols(hgnc_tsv)
+        gene_groups, gene_symbols, gene_aliases = _parse_hgnc_tsv(hgnc_tsv), _hgnc_symbols(hgnc_tsv), _hgnc_aliases(hgnc_tsv)
     except Exception as e:
         raise FastKmException(f"Could not download HGNC gene names for synonym expansion: {e}")
 
@@ -513,10 +521,11 @@ def build_synonym_table(data_dir: str, year: int | None = None) -> None:
     else:
         raise FastKmException(f"Could not download MeSH synonyms for synonym expansion: {last_error}")
 
-    save_synonym_table(data_dir, y, groups + gene_groups, gene_symbols=gene_symbols)
+    save_synonym_table(data_dir, y, groups + gene_groups, gene_symbols=gene_symbols, gene_aliases=gene_aliases)
     print(f"Saved {len(groups)} MeSH {y} and {len(gene_groups)} HGNC synonym groups")
 
-def save_synonym_table(data_dir: str, year: int, groups: list[list[str]], gene_symbols: list[str] = ()) -> None:
+def save_synonym_table(data_dir: str, year: int, groups: list[list[str]], gene_symbols: list[str] = (),
+                       gene_aliases: list[str] = ()) -> None:
     """Normalize synonym groups (terms in their original case) the way queries are, and save them."""
     normalized_groups, group_acronyms = [], []
     for group in groups:
@@ -532,7 +541,8 @@ def save_synonym_table(data_dir: str, year: int, groups: list[list[str]], gene_s
             group_acronyms.append(acronyms)
 
     _write_json(data_dir, SYNONYMS_FILENAME, {"format": TABLE_FORMAT, "year": year, "groups": normalized_groups,
-                                              "acronyms": group_acronyms, "gene_symbols": sorted({_normalize(s) for s in gene_symbols})})
+                                              "acronyms": group_acronyms, "gene_symbols": sorted({_normalize(s) for s in gene_symbols}),
+                                              "gene_aliases": sorted({_normalize(a) for a in gene_aliases})})
 
 def save_abbreviation_table(data_dir: str, groups: list[list[str]]) -> None:
     """Save mined abbreviations, each [short form as papers write it, long forms...], with long forms
@@ -641,6 +651,15 @@ def _hgnc_symbols(tsv: str) -> list[str]:
         if row["status"] == "Approved":
             symbols |= {row["symbol"]} | _split_hgnc_list(row["prev_symbol"])
     return sorted(symbols)
+
+def _hgnc_aliases(tsv: str) -> list[str]:
+    """Every approved gene's aliases that aren't also a current or previous symbol."""
+    symbols = {_normalize(s) for s in _hgnc_symbols(tsv)}
+    aliases = set()
+    for row in csv.DictReader(tsv.splitlines(), delimiter="\t"):
+        if row["status"] == "Approved":
+            aliases |= {a for a in _split_hgnc_list(row["alias_symbol"]) if _normalize(a) not in symbols}
+    return sorted(aliases)
 
 def _gene_name_key(name: str) -> str:
     return util.sanitize_term_for_search(name, keep_logical_operators=False).replace(" ", "")
