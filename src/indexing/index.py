@@ -564,7 +564,7 @@ class Index():
         subterms = util.get_subterms(term)
 
         # handle errors
-        if len(subterms) > 100:
+        if len(set(subterms)) > 100:
             print(f"Too many subterms in composite term, maximum of 100 allowed: {term}")
             return set()
         if not subterms:
@@ -573,7 +573,7 @@ class Index():
 
         # construct PMID sets for each subterm
         subterm_pmids = dict[str, set[int]]()
-        for subterm in subterms:
+        for subterm in dict.fromkeys(subterms):  # each distinct subterm is searched once
             gram_n = util.get_ngram_n(subterm)
 
             # handle errors
@@ -914,75 +914,87 @@ class Index():
     def _search_index(self, subterm: str) -> set[int]:
         gram_n = util.get_ngram_n(subterm)
 
-        # split into ngrams
-        ngrams_to_data = dict()
-        
         if gram_n <= 2:
-            ngrams_to_data[subterm] = None # could be either set or dict later
-        else:
-            tokens = subterm.split(" ")
-            bi_grams = []
-            for i in range(len(tokens) - 1):
-                bi_gram = f"{tokens[i]} {tokens[i+1]}"
-                ngrams_to_data[bi_gram] = dict()
-                bi_grams.append(bi_gram)
+            data = self._get_ngram_data(subterm)
+            return data if isinstance(data, set) else set(data)
 
-        # retrieve ngram data from database
-        for ngram in ngrams_to_data:
-            if ngram in self._ngram_cache:
-                ngrams_to_data[ngram] = self._ngram_cache[ngram]
+        # a phrase of n tokens matches where a set of its bi-grams occurs at the right
+        # offsets, as long as that set covers every token. we use the cheapest such set,
+        # which skips huge bi-grams like 'of the' when it can.
+        tokens = subterm.split(" ")
+        bi_grams = [f"{tokens[i]} {tokens[i+1]}" for i in range(len(tokens) - 1)]
+        sizes = self._get_ngram_sizes(bi_grams)
+        if any(size == 0 for size in sizes):
+            return set() # a bi-gram of the phrase occurs nowhere, so the phrase can't either
+        offsets = _cheapest_bi_gram_cover(sizes)
+
+        # load the smallest bi-grams first, narrowing down candidate PMIDs as we go.
+        # a bi-gram the phrase repeats ('the the the') is loaded once
+        offset_to_data = dict[int, dict[int, list[int]]]()
+        bi_gram_to_data = dict[str, dict[int, list[int]]]()
+        maybe_pmids = None
+        for offset in sorted(offsets, key=lambda o: sizes[o]):
+            bi_gram = bi_grams[offset]
+            if bi_gram in bi_gram_to_data:
+                offset_to_data[offset] = bi_gram_to_data[bi_gram]
                 continue
-            shard_name = _ngram_to_shard_name(ngram)
-            self._idx_cursor.execute(f'''SELECT data FROM {shard_name} WHERE ngram = ?''', (ngram,))
-            rows = self._idx_cursor.fetchall()
-
-            if not rows:
-                # ngram does not occur in any document
-                ngrams_to_data[ngram] = set() if gram_n <= 2 else dict()
-                continue
-
-            for row in rows:
-                data = row[0]
-                pmids_maybe_with_positions = _msgpack_load(data)
-                if ngram not in ngrams_to_data or ngrams_to_data[ngram] is None:
-                    ngrams_to_data[ngram] = pmids_maybe_with_positions
-                else:
-                    ngrams_to_data[ngram].update(pmids_maybe_with_positions)
-
-            # cache expensive ngram data in memory if it's going to be used a lot
-            if len(ngrams_to_data[ngram]) > 1_000_000 and ngram in self._bi_grams_maybe_should_cache:
-                self._ngram_cache[ngram] = ngrams_to_data[ngram]
-
-        # put ngrams together if needed
-        if gram_n <= 2:
-            if isinstance(ngrams_to_data[subterm], set):
-                pmids = ngrams_to_data[subterm]
+            offset_to_data[offset] = bi_gram_to_data[bi_gram] = self._get_ngram_data(bi_gram)
+            if maybe_pmids is None:
+                maybe_pmids = set(offset_to_data[offset])
             else:
-                pmids = set(ngrams_to_data[subterm])
-        else:
-            pmids = set()
-            first_bi_gram = bi_grams[0]
-            first_bi_gram_pmid_to_positions: dict = ngrams_to_data[first_bi_gram]
-            maybe_pmids = set(first_bi_gram_pmid_to_positions)
-            
-            for bi_gram in bi_grams[1:]:
-                maybe_pmids.intersection_update(ngrams_to_data[bi_gram])
+                maybe_pmids.intersection_update(offset_to_data[offset])
+            if not maybe_pmids:
+                return set()
 
-            for pmid in maybe_pmids:
-                for pos0 in first_bi_gram_pmid_to_positions[pmid]:
-                    match = True
-                    current_pos = pos0
-                    for bi_gram in bi_grams[1:]:
-                        current_pos += 1
-                        bi_gram_pmid_to_positions = ngrams_to_data[bi_gram]
-                        if current_pos not in bi_gram_pmid_to_positions[pmid]:
-                            match = False
-                            break
-                    if match:
-                        pmids.add(pmid)
-                        break
+        pmids = set()
+        first_bi_gram_pmid_to_positions = offset_to_data[0]
+        for pmid in maybe_pmids:
+            for pos0 in first_bi_gram_pmid_to_positions[pmid]:
+                if all(pos0 + offset in offset_to_data[offset][pmid] for offset in offsets[1:]):
+                    pmids.add(pmid)
+                    break
 
         return pmids
+
+    def _get_ngram_sizes(self, ngrams: list[str]) -> list[int]:
+        """Stored size of each ngram's data in bytes (0 if it occurs nowhere), without loading the data.
+
+        Only an estimate, for choosing which bi-grams to load: the size column is set when a shard
+        is defragmented (to the sum of its fragments), and rewriting a row's data after documents
+        are removed or revised leaves it alone. 0 is exact, since rows are only inserted with a size."""
+        # an ngram already in memory is nearly free to use
+        return [1 if ngram in self._ngram_cache else self._stored_ngram_size(ngram) for ngram in ngrams]
+
+    def _stored_ngram_size(self, ngram: str) -> int:
+        self._idx_cursor.execute(f'''SELECT SUM(size) FROM {_ngram_to_shard_name(ngram)} WHERE ngram = ?''', (ngram,))
+        return self._idx_cursor.fetchone()[0] or 0
+
+    def _get_ngram_data(self, ngram: str) -> set[int] | dict[int, list[int]]:
+        """PMIDs of a unigram, or PMIDs and positions of a bi-gram."""
+        if ngram in self._ngram_cache:
+            return self._ngram_cache[ngram]
+
+        shard_name = _ngram_to_shard_name(ngram)
+        self._idx_cursor.execute(f'''SELECT data FROM {shard_name} WHERE ngram = ?''', (ngram,))
+        rows = self._idx_cursor.fetchall()
+
+        if not rows:
+            # ngram does not occur in any document
+            return set() if ' ' not in ngram else dict()
+
+        data = None
+        for row in rows:
+            pmids_maybe_with_positions = _msgpack_load(row[0])
+            if data is None:
+                data = pmids_maybe_with_positions
+            else:
+                data.update(pmids_maybe_with_positions)
+
+        # cache expensive ngram data in memory if it's going to be used a lot
+        if len(data) > 1_000_000 and ngram in self._bi_grams_maybe_should_cache:
+            self._ngram_cache[ngram] = data
+
+        return data
 
     def _defragment_shard(self, fragmented_shard: str) -> None:
         shard = fragmented_shard.replace('fragmented_', '')
@@ -1147,11 +1159,25 @@ def _ngram_to_shard_name(ngram: str, get_fragmented_name: bool = False) -> str:
     
     return shard_name
 
+def _cheapest_bi_gram_cover(sizes: list[int]) -> list[int]:
+    """Given the sizes of a phrase's consecutive bi-grams, pick the offsets of the
+    cheapest set of bi-grams that still covers every token of the phrase.
+    The first and last bi-grams are always needed, and no two picked bi-grams may be
+    more than 2 apart, or the token between them would go unchecked."""
+    # best[i] = (cost, offsets) of the cheapest cover of tokens 0..i+1 that picks bi-gram i
+    best = [(sizes[0], [0])]
+    for i in range(1, len(sizes)):
+        candidates = [best[i - 1]] if i < 2 else [best[i - 1], best[i - 2]]
+        cost, offsets = min(candidates, key=lambda c: c[0])
+        best.append((cost + sizes[i], offsets + [i]))
+    return best[-1][1]
+
 def _pmid_to_table_name(pmid: int) -> str:
     return f'documents_{(pmid // 1_000_000):02d}m'
 
 def _evaluate_composite_term(composite_term: str, pmids: dict[str, set[int]]) -> set[int]:
     namespace = dict()
+    names = dict[str, str]()
 
     subterms = util.get_subterms(composite_term, keep_logical_operators=True)
     for i in range(len(subterms)):
@@ -1161,14 +1187,13 @@ def _evaluate_composite_term(composite_term: str, pmids: dict[str, set[int]]) ->
         if subterm in util.logical_operators:
             continue
 
-        # we need to make the subterm a valid Python variable name
-        # 1. replace spaces with underscores
-        # 2. put an underscore in front, in case the subterm starts with a number
-        sanitized_subterm = "_" + subterm.replace(" ", "_")
-        
-        # add the subterm to eval namespace
-        namespace[sanitized_subterm] = pmids.get(subterm, set())
-        subterms[i] = sanitized_subterm
+        # we need to make each subterm a valid Python variable name,
+        # so we generate a variable name here for each subterm.
+        # (a name made from the subterm itself can fail: Python reads 'µ' (micro sign) as 'μ')
+        if subterm not in names:
+            names[subterm] = f"_{len(names)}"
+            namespace[names[subterm]] = pmids.get(subterm, set())
+        subterms[i] = names[subterm]
     
     space_replaced_composite_term = " ".join(subterms)
     try:
