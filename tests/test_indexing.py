@@ -279,5 +279,13 @@ def test_phrase_search_matches_brute_force(temp_dir: str):
         idx.delete_term_from_memory(term)
 
     assert idx.search_documents("cancer zzz cervix") == set()
+
+    # a phrase that repeats a bi-gram loads it once
+    loads = []
+    get_ngram_data = idx._get_ngram_data
+    idx._get_ngram_data = lambda ngram: loads.append(ngram) or get_ngram_data(ngram)
+    phrase = "a b a b a b a"
+    assert idx.search_documents(phrase) == brute_force(phrase.split())
+    assert loads and len(loads) == len(set(loads)), loads
     idx.close()
     _delete_temp_dir(temp_dir)
