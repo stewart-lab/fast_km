@@ -32,20 +32,15 @@ def run_kinderminer_job(params: KinderMinerJobParams) -> list[dict]:
                 top_n_articles_most_recent=params.top_n_articles_most_recent,
                 top_n_articles_highest_impact_factor=params.top_n_articles_highest_impact_factor,
                 scoring=params.scoring,
-                score_ab=kg is not None,
+                score_ab=False,
             )
 
-            if kg and result['ab_pvalue'] <= params.rel_pvalue_cutoff:
-                result['ab_relationship'] = kg.get_relationships(a_term, b_term, params.censor_year_lower, params.censor_year_upper, idx)
-
             results.append(result)
-            report_progress(_calculate_progress(b_i + 1, len(params.b_terms)))
+            report_progress(_SEARCH_PROGRESS * _calculate_progress(b_i + 1, len(params.b_terms)))
 
         idx.delete_term_from_memory(b_term)
 
-    if kg is None:
-        km.score_ab_results(results, params.scoring)  # all at once, far faster than per pair
-    results.sort(key=lambda ab: ab['ab_pred_score'], reverse=True)
+    _score_and_sort(results, params, idx, kg)
 
     if kg:
         kg.close()
@@ -86,23 +81,18 @@ def _run_paired_km(params: KinderMinerJobParams) -> list[dict]:
             top_n_articles_most_recent=params.top_n_articles_most_recent,
             top_n_articles_highest_impact_factor=params.top_n_articles_highest_impact_factor,
             scoring=params.scoring,
-            score_ab=kg is not None,
+            score_ab=False,
         )
 
-        if kg and result['ab_pvalue'] <= params.rel_pvalue_cutoff:
-            result['ab_relationship'] = kg.get_relationships(a_term, b_term, params.censor_year_lower, params.censor_year_upper, idx)
-
         results.append(result)
-        report_progress(_calculate_progress(i + 1, len(params.b_terms)))
+        report_progress(_SEARCH_PROGRESS * _calculate_progress(i + 1, len(params.b_terms)))
 
         if a_term not in repeat_terms:
             idx.delete_term_from_memory(a_term)
         if b_term not in repeat_terms:
             idx.delete_term_from_memory(b_term)
 
-    if kg is None:
-        km.score_ab_results(results, params.scoring)  # all at once, far faster than per pair
-    results.sort(key=lambda ab: ab['ab_pred_score'], reverse=True)
+    _score_and_sort(results, params, idx, kg)
 
     if kg:
         kg.close()
@@ -111,7 +101,22 @@ def _run_paired_km(params: KinderMinerJobParams) -> list[dict]:
     report_progress(1.0)
     return results
 
-def _calculate_progress(b_complete: int, b_total: int) -> float:
-    progress = b_complete / b_total
+def _score_and_sort(results: list[dict], params: KinderMinerJobParams, idx: Index, kg: KnowledgeGraph | None) -> None:
+    """Score every A-B pair at once (far faster than per pair), look up knowledge-graph
+    relationships for the hits, and sort by prediction score, best first."""
+    km.score_ab_results(results, params.scoring)
+    report_progress(_SEARCH_PROGRESS)
+    if kg:
+        hits = [result for result in results if result['ab_pvalue'] <= params.rel_pvalue_cutoff]
+        for i, result in enumerate(hits):
+            result['ab_relationship'] = kg.get_relationships(result['a_term'], result['b_term'], params.censor_year_lower, params.censor_year_upper, idx)
+            report_progress(_SEARCH_PROGRESS + (1 - _SEARCH_PROGRESS) * _calculate_progress(i + 1, len(hits)))
+    results.sort(key=lambda ab: ab['ab_pred_score'], reverse=True)
+
+# share of the progress bar for searching, before scoring and knowledge-graph lookups
+_SEARCH_PROGRESS = 0.95
+
+def _calculate_progress(complete: int, total: int) -> float:
+    progress = complete / total
     progress = min(max(progress, 0.0), 0.9999)
     return progress

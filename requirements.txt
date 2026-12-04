@@ -1,3 +1,4 @@
+numpy                    # vectorized p-values
 scipy                    # fisher's exact test implementation
 nltk                     # text processing
 regex                    # text processing

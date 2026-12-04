@@ -18,7 +18,12 @@ def kinderminer_search(
         scoring: str = 'fet',
         score_ab: bool = True,
     ) -> dict:
-    """"""
+    """Count the documents matching the given terms (at least two of A, B and C) and their
+    pairwise co-occurrence, and score each pair with the given test ('fet' or 'chi-square').
+
+    With score_ab=False the A-B pair is counted but not scored: 'ab_pvalue', 'ab_sort_ratio'
+    and 'ab_pred_score' are None. Callers must pass the results to score_ab_results, which
+    scores them all at once, before reading or sorting on those fields."""
     # validate input
     if not ((a_term and b_term) or (b_term and c_term) or (a_term and c_term)):
         raise ValueError("Must provide at least two of the three terms (A, B, C)")
@@ -113,27 +118,34 @@ def kinderminer_search(
 
 def score_ab_results(results: list[dict], scoring: str = 'fet') -> None:
     """Fill in the A-B p-value, sort ratio and prediction score of results from
-    kinderminer_search(..., score_ab=False). For Fisher's exact test the p-values are computed
-    in one vectorized call: scipy.stats.fisher_exact costs ~130 us per table, mostly overhead,
-    which was a third of a job with 17,544 B terms."""
+    kinderminer_search(..., score_ab=False). The p-values are computed in one vectorized call:
+    scipy.stats.fisher_exact costs ~130 us per table, mostly overhead, which was a third of a
+    job with 17,544 B terms."""
     tables = [_table_from_counts(r['ab_count'], r['a_count'], r['b_count'], r['total_count']) for r in results]
-    if scoring == 'fet':
-        pvalues = _fisher_exact_greater(tables)
-    else:
-        pvalues = [_compute_pvalue(table, scoring) for table in tables]
-    for result, table, pvalue in zip(results, tables, pvalues):
+    for result, table, pvalue in zip(results, tables, _compute_pvalues(tables, scoring)):
         result['ab_sort_ratio'] = _compute_sort_ratio(table)
-        result['ab_pvalue'] = float(pvalue)
-        result['ab_pred_score'] = _compute_prediction_score(result['ab_pvalue'], result['ab_sort_ratio'])
+        result['ab_pvalue'] = pvalue
+        result['ab_pred_score'] = _compute_prediction_score(pvalue, result['ab_sort_ratio'])
 
 def _table_from_counts(ab_count: int, a_count: int, b_count: int, total_n: int) -> list[list[int]]:
     return [[ab_count, a_count - ab_count],
             [b_count - ab_count, total_n - a_count - b_count + ab_count]]
 
+def _compute_pvalues(tables: list[list[list[int]]], test: str) -> list[float]:
+    if test == 'fet':
+        return _fisher_exact_greater(tables)
+    elif test == 'chi-square':
+        return _chi_square_greater(tables)
+    else:
+        raise ValueError(f"Unknown statistical test: {test}")
+
+def _compute_pvalue(table: list[list[int]], test: str) -> float:
+    return _compute_pvalues([table], test)[0]
+
 def _fisher_exact_greater(tables: list[list[list[int]]]) -> list[float]:
-    """One-sided ('greater') Fisher's exact test p-values, as _fisher_exact computes them one at
-    a time: the hypergeometric probability of at least the observed A-B count, given the row
-    and column totals. A table scipy.stats.fisher_exact rejects (a negative cell) gets 1.0."""
+    """One-sided Fisher's exact test p-values, as scipy.stats.fisher_exact(table, 'greater')
+    computes them one table at a time: the hypergeometric probability of at least the observed
+    A-B count, given the row and column totals. A table with a negative cell gets 1.0."""
     if not tables:
         return []
     t = np.array(tables, dtype=np.int64).reshape(-1, 4)
@@ -141,6 +153,27 @@ def _fisher_exact_greater(tables: list[list[list[int]]]) -> list[float]:
     pvalues = scipy.stats.hypergeom.sf(a - 1, a + b + c + d, a + b, a + c)
     invalid = (t < 0).any(axis=1) | np.isnan(pvalues)
     return np.where(invalid, 1.0, np.minimum(pvalues, 1.0)).tolist()
+
+def _chi_square_greater(tables: list[list[list[int]]]) -> list[float]:
+    """One-sided chi-square test p-values: the chance of A and B co-occurring at least this much
+    more than expected. The statistic is scipy.stats.chi2_contingency's for a 2x2 table, with
+    Yates' correction; its signed square root is normal under the null hypothesis. A table with
+    a negative cell, or an empty row or column, gets 1.0."""
+    if not tables:
+        return []
+    t = np.array(tables, dtype=np.float64).reshape(-1, 4)
+    a, b, c, d = t[:, 0], t[:, 1], t[:, 2], t[:, 3]
+    n = a + b + c + d
+    rows = np.stack([a + b, a + b, c + d, c + d], axis=1)
+    cols = np.stack([a + c, b + d, a + c, b + d], axis=1)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        expected = rows * cols / n[:, None]
+        excess = t[:, 0] - expected[:, 0]  # the same size, up to sign, in every cell of a 2x2 table
+        corrected = np.maximum(np.abs(excess) - 0.5, 0.0)  # Yates' correction
+        statistic = (corrected[:, None] ** 2 / expected).sum(axis=1)
+        pvalues = scipy.stats.norm.sf(np.sign(excess) * np.sqrt(statistic))
+    invalid = (t < 0).any(axis=1) | (expected <= 0).any(axis=1) | np.isnan(pvalues)
+    return np.where(invalid, 1.0, pvalues).tolist()
 
 def _get_contingency_table(a_term_set: set, b_term_set: set, total_n: int) -> list[list[int]]:
     """Populates the table for the Fisher's exact test"""
@@ -153,30 +186,6 @@ def _get_contingency_table(a_term_set: set, b_term_set: set, total_n: int) -> li
             [b_not_a, not_a_not_b]]
 
     return table
-
-def _fisher_exact(table: list[list[int]]) -> float:
-    try:
-        pvalue = float(scipy.stats.fisher_exact(table, 'greater')[1])
-        return pvalue
-    except ValueError:
-        return 1.0
-
-def _chi_square(table: list[list[int]]) -> float:
-    try:
-        pvalue = float(scipy.stats.chi2_contingency(table, 'greater')[1])
-        return pvalue
-    except ValueError:
-        # default to a p-value of 1.0
-        # this happens if the sum of a row or column is 0
-        return 1.0
-
-def _compute_pvalue(table: list[list[int]], test: str) -> float:
-    if test == 'chi-square':
-        return _chi_square(table)
-    elif test == 'fet':
-        return _fisher_exact(table)
-    else:
-        raise ValueError(f"Unknown statistical test: {test}")
 
 def _compute_sort_ratio(table: list[list[int]]) -> float:
     denom = (table[0][0] + table[1][0])
