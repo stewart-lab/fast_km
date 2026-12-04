@@ -66,16 +66,16 @@ def test_chi_square_is_one_sided():
     assert km._compute_pvalue(enriched, 'chi-square') < 1e-100
     assert km._compute_pvalue(enriched, 'fet') < 1e-100
 
-def test_score_ab_results_matches_kinderminer_search_scoring():
+def test_score_results_scores_every_pair():
+    counts = [(4, 192925, 1933, 25744066), (0, 10, 10, 1000), (10, 10, 10, 1000), (5, 0, 0, 0)]
     for scoring in ['fet', 'chi-square']:
-        results = []
-        for ab, a, b, n in [(4, 192925, 1933, 25744066), (0, 10, 10, 1000), (10, 10, 10, 1000), (5, 0, 0, 0)]:
-            table = km._table_from_counts(ab, a, b, n)
-            p = km._compute_pvalue(table, scoring)
-            r = km._compute_sort_ratio(table)
-            results.append(({"ab_count": ab, "a_count": a, "b_count": b, "total_count": n},
-                            {"ab_pvalue": p, "ab_sort_ratio": r, "ab_pred_score": km._compute_prediction_score(p, r)}))
-        km.score_ab_results([r for r, _ in results], scoring)
-        for r, expected in results:
-            for key, value in expected.items():
-                assert math.isclose(r[key], value, rel_tol=1e-9, abs_tol=1e-12), (scoring, key, r, expected)
+        for pair, x, y in [('ab', 'a', 'b'), ('bc', 'b', 'c'), ('ac', 'a', 'c')]:
+            results = [{f'{pair}_count': xy, f'{x}_count': nx, f'{y}_count': ny, 'total_count': n} for xy, nx, ny, n in counts]
+            km.score_results(results, scoring)
+            for result, (xy, nx, ny, n) in zip(results, counts):
+                table = [[xy, nx - xy], [ny - xy, n - nx - ny + xy]]
+                p = km._compute_pvalue(table, scoring)
+                r = km._compute_sort_ratio(table)
+                expected = {'pvalue': p, 'sort_ratio': r, 'pred_score': km._compute_prediction_score(p, r)}
+                for key, value in expected.items():
+                    assert math.isclose(result[f'{pair}_{key}'], value, rel_tol=1e-9, abs_tol=1e-12), (scoring, pair, key, result)

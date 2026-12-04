@@ -4,6 +4,9 @@ import scipy.stats
 from src.global_vars import MAX_CENSOR_YEAR, MIN_CENSOR_YEAR
 from src.indexing.index import Index
 
+# the pairs a KinderMiner result can hold, as (pair, first term, second term)
+_PAIRS = [('ab', 'a', 'b'), ('bc', 'b', 'c'), ('ac', 'a', 'c')]
+
 def kinderminer_search(
         idx: Index, 
         a_term: str, 
@@ -15,119 +18,58 @@ def kinderminer_search(
         top_n_articles_most_cited: int = 0,
         top_n_articles_most_recent: int = 10, 
         top_n_articles_highest_impact_factor: int = 0,
-        scoring: str = 'fet',
-        score_ab: bool = True,
     ) -> dict:
-    """Count the documents matching the given terms (at least two of A, B and C) and their
-    pairwise co-occurrence, and score each pair with the given test ('fet' or 'chi-square').
+    """Count the documents matching the given terms (at least two of A, B and C) and each pair
+    of them, and optionally report some of each pair's shared PMIDs.
 
-    With score_ab=False the A-B pair is counted but not scored: 'ab_pvalue', 'ab_sort_ratio'
-    and 'ab_pred_score' are None. Callers must pass the results to score_ab_results, which
-    scores them all at once, before reading or sorting on those fields."""
-    # validate input
-    if not ((a_term and b_term) or (b_term and c_term) or (a_term and c_term)):
+    The result has each pair's p-value, sort ratio and prediction score ('ab_pvalue', ...) as
+    None. Pass the results to score_results, which scores them all in one vectorized call, before
+    reading or sorting on those fields."""
+    terms = {'a': a_term, 'b': b_term, 'c': c_term}
+    pairs = [(pair, x, y) for pair, x, y in _PAIRS if terms[x] and terms[y]]
+    if not pairs:
         raise ValueError("Must provide at least two of the three terms (A, B, C)")
 
-    result = dict()
-
     # search documents in the corpus for the ABC terms
-    n_total_abstracts = idx.count_documents(censor_year_lower, censor_year_upper)
-    result['total_count'] = n_total_abstracts
-    if a_term and b_term:
-        a_term_set = idx.search_documents(a_term, censor_year_lower, censor_year_upper)
-        b_term_set = idx.search_documents(b_term, censor_year_lower, censor_year_upper)
-        ab_table = _get_contingency_table(a_term_set, b_term_set, n_total_abstracts)
-    if b_term and c_term:
-        b_term_set = idx.search_documents(b_term, censor_year_lower, censor_year_upper)
-        c_term_set = idx.search_documents(c_term, censor_year_lower, censor_year_upper)
-        bc_table = _get_contingency_table(b_term_set, c_term_set, n_total_abstracts)
-    if a_term and c_term:
-        a_term_set = idx.search_documents(a_term, censor_year_lower, censor_year_upper)
-        c_term_set = idx.search_documents(c_term, censor_year_lower, censor_year_upper)
-        ac_table = _get_contingency_table(a_term_set, c_term_set, n_total_abstracts)
-    
-    # statistical testing and scoring
-    if a_term and b_term:
-        if score_ab:
-            ab_pvalue = _compute_pvalue(ab_table, scoring)
-            ab_sort_ratio = _compute_sort_ratio(ab_table)
-            ab_prediction_score = _compute_prediction_score(ab_pvalue, ab_sort_ratio)
-        else:
-            ab_pvalue = ab_sort_ratio = ab_prediction_score = None  # filled in by score_ab_results
-        result['ab_sort_ratio'] = ab_sort_ratio
-        result['ab_pred_score'] = ab_prediction_score
-        result['ab_pvalue'] = ab_pvalue
-    if b_term and c_term:
-        bc_pvalue = _compute_pvalue(bc_table, scoring)
-        bc_sort_ratio = _compute_sort_ratio(bc_table)
-        bc_prediction_score = _compute_prediction_score(bc_pvalue, bc_sort_ratio)
-        result['bc_sort_ratio'] = bc_sort_ratio
-        result['bc_pred_score'] = bc_prediction_score
-        result['bc_pvalue'] = bc_pvalue
-    if a_term and c_term:
-        ac_pvalue = _compute_pvalue(ac_table, scoring)
-        ac_sort_ratio = _compute_sort_ratio(ac_table)
-        ac_prediction_score = _compute_prediction_score(ac_pvalue, ac_sort_ratio)
-        result['ac_sort_ratio'] = ac_sort_ratio
-        result['ac_pred_score'] = ac_prediction_score
-        result['ac_pvalue'] = ac_pvalue
+    result = {'total_count': idx.count_documents(censor_year_lower, censor_year_upper)}
+    pmids = {x: idx.search_documents(term, censor_year_lower, censor_year_upper) for x, term in terms.items() if term}
+    pair_pmids = {pair: pmids[x] & pmids[y] for pair, x, y in pairs}
 
-    # get information about the sets
-    if a_term:
-        result['a_term'] = a_term
-        result['a_count'] = len(a_term_set)
-    if b_term:
-        result['b_term'] = b_term
-        result['b_count'] = len(b_term_set)
-    if c_term:
-        result['c_term'] = c_term
-        result['c_count'] = len(c_term_set)
-
-    if a_term and b_term:
-        result['ab_count'] = ab_table[0][0]
-    if b_term and c_term:
-        result['bc_count'] = bc_table[0][0]
-    if a_term and c_term:
-        result['ac_count'] = ac_table[0][0]
+    for pair, _, _ in pairs:
+        result[f'{pair}_sort_ratio'] = result[f'{pair}_pred_score'] = result[f'{pair}_pvalue'] = None  # set by score_results
+    for x, term in terms.items():
+        if term:
+            result[f'{x}_term'] = term
+            result[f'{x}_count'] = len(pmids[x])
+    for pair, _, _ in pairs:
+        result[f'{pair}_count'] = len(pair_pmids[pair])
 
     # report PMID intersections
     if return_pmids:
-        if a_term and b_term:
-            ab_pmid_intersection = a_term_set & b_term_set
-            top_n_ab_pmids = set()
-            top_n_ab_pmids.update(idx.top_n_pmids_by_year(ab_pmid_intersection, top_n_articles_most_recent))
-            top_n_ab_pmids.update(idx.top_n_pmids_by_impact_factor(ab_pmid_intersection, top_n_articles_highest_impact_factor))
-            top_n_ab_pmids.update(idx.top_n_pmids_by_citation_count(ab_pmid_intersection, top_n_articles_most_cited))
-            result['ab_pmid_intersection'] = list(top_n_ab_pmids)
-        if b_term and c_term:
-            bc_pmid_intersection = b_term_set & c_term_set
-            top_n_bc_pmids = set()
-            top_n_bc_pmids.update(idx.top_n_pmids_by_year(bc_pmid_intersection, top_n_articles_most_recent))
-            top_n_bc_pmids.update(idx.top_n_pmids_by_impact_factor(bc_pmid_intersection, top_n_articles_highest_impact_factor))
-            top_n_bc_pmids.update(idx.top_n_pmids_by_citation_count(bc_pmid_intersection, top_n_articles_most_cited))
-            result['bc_pmid_intersection'] = list(top_n_bc_pmids)
-        if a_term and c_term:
-            ac_pmid_intersection = a_term_set & c_term_set
-            top_n_ac_pmids = set()
-            top_n_ac_pmids.update(idx.top_n_pmids_by_year(ac_pmid_intersection, top_n_articles_most_recent))
-            top_n_ac_pmids.update(idx.top_n_pmids_by_impact_factor(ac_pmid_intersection, top_n_articles_highest_impact_factor))
-            top_n_ac_pmids.update(idx.top_n_pmids_by_citation_count(ac_pmid_intersection, top_n_articles_most_cited))
-            result['ac_pmid_intersection'] = list(top_n_ac_pmids)
+        for pair, _, _ in pairs:
+            top_n_pmids = set()
+            top_n_pmids.update(idx.top_n_pmids_by_year(pair_pmids[pair], top_n_articles_most_recent))
+            top_n_pmids.update(idx.top_n_pmids_by_impact_factor(pair_pmids[pair], top_n_articles_highest_impact_factor))
+            top_n_pmids.update(idx.top_n_pmids_by_citation_count(pair_pmids[pair], top_n_articles_most_cited))
+            result[f'{pair}_pmid_intersection'] = list(top_n_pmids)
 
     return result
 
-def score_ab_results(results: list[dict], scoring: str = 'fet') -> None:
-    """Fill in the A-B p-value, sort ratio and prediction score of results from
-    kinderminer_search(..., score_ab=False). The p-values are computed in one vectorized call:
-    scipy.stats.fisher_exact costs ~130 us per table, mostly overhead, which was a third of a
-    job with 17,544 B terms."""
-    tables = [_table_from_counts(r['ab_count'], r['a_count'], r['b_count'], r['total_count']) for r in results]
-    for result, table, pvalue in zip(results, tables, _compute_pvalues(tables, scoring)):
-        result['ab_sort_ratio'] = _compute_sort_ratio(table)
-        result['ab_pvalue'] = pvalue
-        result['ab_pred_score'] = _compute_prediction_score(pvalue, result['ab_sort_ratio'])
+def score_results(results: list[dict], scoring: str = 'fet') -> None:
+    """Fill in the p-value, sort ratio and prediction score of every pair in results from
+    kinderminer_search, with the given test ('fet' or 'chi-square'). The p-values for each kind
+    of pair are computed in one vectorized call: scipy.stats.fisher_exact costs ~130 us per
+    table, mostly overhead, which was a third of a job with 17,544 B terms."""
+    for pair, x, y in _PAIRS:
+        to_score = [r for r in results if f'{pair}_count' in r]
+        tables = [_table_from_counts(r[f'{pair}_count'], r[f'{x}_count'], r[f'{y}_count'], r['total_count']) for r in to_score]
+        for result, table, pvalue in zip(to_score, tables, _compute_pvalues(tables, scoring)):
+            result[f'{pair}_sort_ratio'] = _compute_sort_ratio(table)
+            result[f'{pair}_pvalue'] = pvalue
+            result[f'{pair}_pred_score'] = _compute_prediction_score(pvalue, result[f'{pair}_sort_ratio'])
 
 def _table_from_counts(ab_count: int, a_count: int, b_count: int, total_n: int) -> list[list[int]]:
+    """The 2x2 contingency table of two terms: [[both, first only], [second only, neither]]."""
     return [[ab_count, a_count - ab_count],
             [b_count - ab_count, total_n - a_count - b_count + ab_count]]
 
@@ -174,18 +116,6 @@ def _chi_square_greater(tables: list[list[list[int]]]) -> list[float]:
         pvalues = scipy.stats.norm.sf(np.sign(excess) * np.sqrt(statistic))
     invalid = (t < 0).any(axis=1) | (expected <= 0).any(axis=1) | np.isnan(pvalues)
     return np.where(invalid, 1.0, pvalues).tolist()
-
-def _get_contingency_table(a_term_set: set, b_term_set: set, total_n: int) -> list[list[int]]:
-    """Populates the table for the Fisher's exact test"""
-    a_and_b = len(a_term_set & b_term_set)
-    b_not_a = len(b_term_set) - a_and_b
-    a_not_b = len(a_term_set) - a_and_b
-    not_a_not_b = total_n - a_and_b - b_not_a - a_not_b
-
-    table = [[a_and_b, a_not_b],
-            [b_not_a, not_a_not_b]]
-
-    return table
 
 def _compute_sort_ratio(table: list[list[int]]) -> float:
     denom = (table[0][0] + table[1][0])
