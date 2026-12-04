@@ -928,11 +928,17 @@ class Index():
             return set() # a bi-gram of the phrase occurs nowhere, so the phrase can't either
         offsets = _cheapest_bi_gram_cover(sizes)
 
-        # load the smallest bi-grams first, narrowing down candidate PMIDs as we go
+        # load the smallest bi-grams first, narrowing down candidate PMIDs as we go.
+        # a bi-gram the phrase repeats ('the the the') is loaded once
         offset_to_data = dict[int, dict[int, list[int]]]()
+        bi_gram_to_data = dict[str, dict[int, list[int]]]()
         maybe_pmids = None
         for offset in sorted(offsets, key=lambda o: sizes[o]):
-            offset_to_data[offset] = self._get_ngram_data(bi_grams[offset])
+            bi_gram = bi_grams[offset]
+            if bi_gram in bi_gram_to_data:
+                offset_to_data[offset] = bi_gram_to_data[bi_gram]
+                continue
+            offset_to_data[offset] = bi_gram_to_data[bi_gram] = self._get_ngram_data(bi_gram)
             if maybe_pmids is None:
                 maybe_pmids = set(offset_to_data[offset])
             else:
@@ -951,7 +957,11 @@ class Index():
         return pmids
 
     def _get_ngram_sizes(self, ngrams: list[str]) -> list[int]:
-        """Stored size of each ngram's data in bytes (0 if it occurs nowhere), without loading the data."""
+        """Stored size of each ngram's data in bytes (0 if it occurs nowhere), without loading the data.
+
+        Only an estimate, for choosing which bi-grams to load: the size column is set when a shard
+        is defragmented (to the sum of its fragments), and rewriting a row's data after documents
+        are removed or revised leaves it alone. 0 is exact, since rows are only inserted with a size."""
         # an ngram already in memory is nearly free to use
         return [1 if ngram in self._ngram_cache else self._stored_ngram_size(ngram) for ngram in ngrams]
 
