@@ -296,9 +296,13 @@ class Index():
                     util.index_document(doc, index_update)
 
                     # record this document and the cached phrases it contains. committed with
-                    # the batch below, so a crashed run can be resumed without losing them
+                    # the batch below, so a crashed run can be resumed without losing them.
+                    # a document revised again before a resumed run is indexed twice in the same
+                    # tracking window, so its earlier version's matches are cleared first
                     if cached_phrase_matcher:
                         self._idx_cursor.execute('''INSERT OR IGNORE INTO query_cache_delta_docs (pmid) VALUES (?)''', (doc.pmid,))
+                        if self._idx_cursor.rowcount == 0: # already recorded in this window
+                            self._idx_cursor.execute('''DELETE FROM query_cache_delta_matches WHERE pmid = ?''', (doc.pmid,))
                         for phrase in _find_cached_phrases(doc, cached_phrase_matcher):
                             self._idx_cursor.execute('''INSERT OR IGNORE INTO query_cache_delta_matches (term, pmid) VALUES (?, ?)''', (phrase, doc.pmid))
 
