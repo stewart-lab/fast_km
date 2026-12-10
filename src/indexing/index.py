@@ -68,6 +68,7 @@ Updates:
   - The abstracts are read and indexed in the same way as the initial build.
     The data is inserted into the fragmented shards.
   - Defragmentation merges the new data with existing shard data.
+  - Then the n-grams that revised documents no longer have are deleted from the shards.
 
 Query Process:
   - Hash search term to determine its shard (1-950)
@@ -332,14 +333,43 @@ class Index():
         progress = 0.25
         yield progress
 
+        ## --- defragment the shards ---
+        # this runs before version conflicts are resolved, so that every version of a document
+        # that was ever indexed, including one a crashed run left in the fragmented shards, is
+        # in the defragmented shards when its old n-grams are deleted (#113)
+        fragmented_shards = self._get_tables("fragmented_%")
+        fragmented_shards.sort()
+
+        if fragmented_shards:
+            print("Defragmenting shards...")
+        else:
+            print("No shards to defragment.")
+
+        n_defragmented = 0
+        for fragmented_shard in fragmented_shards:
+            self._defragment_shard(fragmented_shard)
+
+            # calculate progress for step 2
+            n_defragmented += 1
+            progress = (n_defragmented / len(fragmented_shards)) * 0.25 + 0.25
+            yield progress
+
+
+        # step 2 of 4 complete
+        progress = 0.5
+        yield progress
         ## --- manage document version conflicts ---
         print("Checking for version conflicts...")
         # get the indexed version UUIDs of all docs that have >1 version
         version_cursor = self._corpus.cursor()
         version_cursor.execute('''SELECT pmid, uuid FROM document_versions WHERE is_indexed = 1''')
         
+        # a document can have more than one version marked indexed: a run that stops after step 1
+        # marks the new version indexed in the documents table, and if the document is revised
+        # again before the rerun, that version is copied into document_versions as indexed while
+        # the version before it is still marked indexed too (#113). all of them are resolved.
         pmids_to_reindex = dict[int, list[str]]() # pmid -> list of n-grams that need to be re-indexed for this doc
-        indexed_versions = dict[int, str]() # pmid -> uuid, for the version that is currently indexed in the defragmented shard
+        indexed_versions = dict[int, list[str]]() # pmid -> uuids of the versions whose n-grams are in the index
         canonical_versions = dict[int, str]() # pmid -> uuid, for the version that is in the document corpus (the 'canonical' version)
 
         while True:
@@ -359,7 +389,7 @@ class Index():
             # determine if there's a version conflict
             if indexed_version_uuid != canonical_version_uuid:
                 pmids_to_reindex[pmid] = []
-                indexed_versions[pmid] = indexed_version_uuid
+                indexed_versions.setdefault(pmid, []).append(indexed_version_uuid)
                 canonical_versions[pmid] = canonical_version_uuid
         
         version_cursor.close()
@@ -397,7 +427,8 @@ class Index():
 
             # update document_versions table so there's no 'is_indexed' mismatch anymore
             for pmid in batch:
-                cursor.execute(f'''UPDATE document_versions SET is_indexed = 0 WHERE uuid = ?''', (indexed_versions[pmid],))
+                for indexed_uuid in indexed_versions[pmid]:
+                    cursor.execute(f'''UPDATE document_versions SET is_indexed = 0 WHERE uuid = ?''', (indexed_uuid,))
                 cursor.execute(f'''UPDATE document_versions SET is_indexed = 1 WHERE uuid = ?''', (canonical_versions[pmid],))
 
             # deleting a PMID that's already gone does nothing, so if indexing stops before this
@@ -405,38 +436,16 @@ class Index():
             self._index.commit()
             self._corpus.commit()
 
-            # calculate progress for step 2
-            progress = (batch_start + len(batch)) / len(conflict_pmids) * 0.25 + 0.25
+            # calculate progress for step 3
+            progress = (batch_start + len(batch)) / len(conflict_pmids) * 0.25 + 0.5
             yield progress
 
         cursor.close()
 
-        # step 2 of 4 complete
-        progress = 0.5
-        yield progress
-
-        ## --- defragment the shards ---
-        fragmented_shards = self._get_tables("fragmented_%")
-        fragmented_shards.sort()
-
-        if fragmented_shards:
-            print("Defragmenting shards...")
-        else:
-            print("No shards to defragment.")
-
-        n_defragmented = 0
-        for fragmented_shard in fragmented_shards:
-            self._defragment_shard(fragmented_shard)
-
-            # calculate progress for step 3
-            n_defragmented += 1
-            progress = (n_defragmented / len(fragmented_shards)) * 0.25 + 0.5
-            yield progress
-
-
         # step 3 of 4 complete
         progress = 0.75
         yield progress
+
 
 
         ## --- update disk cache ---
@@ -949,12 +958,13 @@ class Index():
 
         return pmids
 
-    def _ngrams_deleted_in_new_version(self, pmid: int, indexed_uuid: str) -> set[str]:
-        """N-grams of the indexed (old) version of a document that its canonical (new) version doesn't have."""
-        self._corpus_cursor.execute(f'''SELECT title, abstract FROM document_versions WHERE uuid = ?''', (indexed_uuid,))
-        title, abstract = self._corpus_cursor.fetchone()
+    def _ngrams_deleted_in_new_version(self, pmid: int, indexed_uuids: list[str]) -> set[str]:
+        """N-grams of the indexed (old) versions of a document that its canonical (new) version doesn't have."""
         ngrams_indexed = dict[str, dict[int, list[int]]]()
-        util.index_document(Document(pmid=pmid, pub_year=0, title=title, abstract=abstract, origin=''), ngrams_indexed)
+        for indexed_uuid in indexed_uuids:
+            self._corpus_cursor.execute(f'''SELECT title, abstract FROM document_versions WHERE uuid = ?''', (indexed_uuid,))
+            title, abstract = self._corpus_cursor.fetchone()
+            util.index_document(Document(pmid=pmid, pub_year=0, title=title, abstract=abstract, origin=''), ngrams_indexed)
 
         self._corpus_cursor.execute(f'''SELECT title, abstract FROM {_pmid_to_table_name(pmid)} WHERE pmid = ?''', (pmid,))
         title, abstract = self._corpus_cursor.fetchone()
@@ -992,7 +1002,8 @@ class Index():
         from itertools import groupby
 
         # get fragmented shard data and group by ngram
-        fragment_cursor.execute(f'''SELECT ngram, data FROM {fragmented_shard} ORDER BY ngram''')
+        # in insertion order within an n-gram, so a document's newest version is merged last
+        fragment_cursor.execute(f'''SELECT ngram, data FROM {fragmented_shard} ORDER BY ngram, rowid''')
         for ngram, rows in groupby(fragment_cursor, key=lambda row: row[0]):
             fragment_rows = [("", ngram, data, len(data)) for _, data in rows]
             

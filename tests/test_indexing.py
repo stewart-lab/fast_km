@@ -295,6 +295,104 @@ def test_revised_documents_match_fresh_index(temp_dir: str, monkeypatch):
     fresh.close()
     _delete_temp_dir(temp_dir)
 
+def _all_ngram_data(idx):
+    """Every n-gram's merged PMID (and position) data across its shard rows."""
+    import src.indexing.index as index_mod
+    out = {}
+    for shard in idx._get_tables("shard_%"):
+        for ngram, data in idx._index.execute(f"SELECT ngram, data FROM {shard}"):
+            decoded = index_mod._msgpack_load(data)
+            merged = out.setdefault(ngram, set() if isinstance(decoded, set) else {})
+            for pmid in decoded:
+                assert pmid not in merged, f"PMID {pmid} is in more than one row of {ngram!r}"
+            merged.update(decoded)
+    return {ngram: data for ngram, data in out.items() if data}
+
+def test_revised_again_before_rerun_example(temp_dir: str):
+    """#113: a document revised, a run that stops after step 1, and a second revision before
+    the rerun. The middle version's n-grams must not end up in the index."""
+    _delete_temp_dir(temp_dir)
+    data_dir = os.path.join(temp_dir, "revised_twice_example")
+    def doc(pmid, abstract):
+        return Document(pmid=pmid, pub_year=2000, title="t", abstract=abstract, origin="x")
+
+    idx = Index(data_dir)
+    idx.add_or_update_documents([doc(1, "filler words 1"), doc(2, "filler words 2")])
+    for _ in idx.index_documents():
+        pass
+
+    idx.add_or_update_documents([doc(2, "now alpha beta gamma too")])
+    for progress in idx.index_documents():
+        if progress >= 0.25:
+            break
+    idx.close()
+
+    idx = Index(data_dir)
+    idx.add_or_update_documents([doc(2, "no phrase any more")])
+    for _ in idx.index_documents():
+        pass
+
+    assert idx.search_documents("alpha beta gamma") == set()
+    assert idx.search_documents("now alpha") == set()
+    assert idx.search_documents("now") == set()
+    assert idx.search_documents("no phrase any more") == {2}
+    assert idx.search_documents("filler words") == {1}
+
+    # every version that was marked indexed is resolved, so another run changes nothing
+    idx._corpus_cursor.execute("SELECT COUNT(*) FROM document_versions WHERE pmid = 2 AND is_indexed = 1")
+    assert idx._corpus_cursor.fetchone()[0] == 1
+    idx.close()
+    _delete_temp_dir(temp_dir)
+
+@pytest.mark.parametrize("crash_at", [0.25, 0.40, 0.60])
+def test_revised_again_after_crash_matches_fresh_index(temp_dir: str, monkeypatch, crash_at: float):
+    """Documents are revised, the run stops partway (after step 1, or partway through step 2
+    or 3), some of them and some others are revised again, and the run is resumed. The index
+    must equal one built from scratch from the final text, positions included."""
+    import random
+    import src.indexing.index as index_mod
+    _delete_temp_dir(temp_dir)
+    rng = random.Random(113)
+    words = ["cancer", "of", "the", "cervix", "cell", "growth", "in", "patients", "alpha", "beta"]
+    def text(n):
+        return " ".join(rng.choice(words) for _ in range(n))
+    def version(pmid, year):
+        return Document(pmid=40_000_000 + pmid, pub_year=year, title=text(5), abstract=text(30), origin=f"{year}.xml.gz")
+
+    v1 = [version(p, 2020) for p in range(1, 61)]
+    v2 = [version(p, 2021) for p in range(1, 41)]      # revised, then the run stops
+    v3 = [version(p, 2022) for p in range(21, 51)]     # revised again before the rerun (21-40), or once (41-50)
+    final = {d.pmid: d for d in v1 + v2 + v3}
+
+    monkeypatch.setattr(index_mod, "VERSION_CONFLICT_BATCH_SIZE", 7)
+    data_dir = os.path.join(temp_dir, "incremental")
+    idx = Index(data_dir)
+    idx.add_or_update_documents(v1)
+    for _ in idx.index_documents():
+        pass
+    idx.add_or_update_documents(v2)
+    for progress in idx.index_documents():
+        if progress >= crash_at:
+            break
+    idx.close()
+
+    idx = Index(data_dir)
+    idx.add_or_update_documents(v3)
+    for _ in idx.index_documents():
+        pass
+
+    fresh = Index(os.path.join(temp_dir, "fresh"))
+    fresh.add_or_update_documents(list(final.values()))
+    for _ in fresh.index_documents():
+        pass
+
+    assert _all_ngram_data(idx) == _all_ngram_data(fresh)
+    for phrase in ["cancer of the", "alpha beta", "the cervix", "growth in patients"]:
+        assert idx.search_documents(phrase) == fresh.search_documents(phrase), phrase
+    idx.close()
+    fresh.close()
+    _delete_temp_dir(temp_dir)
+
 def _delete_temp_dir(temp_dir: str):
     if os.path.exists(temp_dir):
         for root, dirs, files in os.walk(temp_dir, topdown=False):
