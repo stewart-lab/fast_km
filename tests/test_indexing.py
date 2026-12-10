@@ -1,4 +1,5 @@
 import os
+import msgpack
 import pytest
 import src.indexing.indexing_util as util
 from src.documents.document import Document
@@ -229,6 +230,288 @@ def test_disk_cache(temp_dir: str):
     idx.close()
     _delete_temp_dir(temp_dir)
 
+
+class _Corpus:
+    """Random documents over a tiny vocabulary, so phrases repeat and overlap a lot,
+    with a brute-force phrase search to check the index against."""
+    vocab = ["of", "the", "cancer", "cervix", "a", "b"]
+
+    def __init__(self, seed: int):
+        import random
+        self.rng = random.Random(seed)
+        self.docs = dict[int, tuple[str, str]]()
+
+    def random_text(self, min_len: int, max_len: int) -> str:
+        return " ".join(self.rng.choice(self.vocab) for _ in range(self.rng.randint(min_len, max_len)))
+
+    def add(self, idx: Index, pmids) -> None:
+        new_docs = []
+        for pmid in pmids:
+            self.docs[pmid] = (self.random_text(0, 6), self.random_text(1, 30))
+            title, abstract = self.docs[pmid]
+            new_docs.append(Document(pmid=pmid, pub_year=2020, title=title, abstract=abstract, origin="test.xml.gz"))
+        idx.add_or_update_documents(new_docs)
+
+    def set_text(self, idx: Index, pmid: int, title: str, abstract: str) -> None:
+        self.docs[pmid] = (title, abstract)
+        idx.add_or_update_documents([Document(pmid=pmid, pub_year=2020, title=title, abstract=abstract, origin="test.xml.gz")])
+
+    def random_phrase(self) -> str:
+        return self.random_text(3, 5)
+
+    def brute_force(self, phrase: str) -> set[int]:
+        tokens = phrase.split(" ")
+        n = len(tokens)
+        found = set()
+        for pmid, (title, abstract) in self.docs.items():
+            for text in (util.tokenize_text(title), util.tokenize_text(abstract)):
+                if any(text[i:i + n] == tokens for i in range(len(text) - n + 1)):
+                    found.add(pmid)
+        return found
+
+def _cached_entries(idx: Index) -> dict[str, set[int]]:
+    from src.indexing.index import _msgpack_load
+    idx._idx_cursor.execute("SELECT term, data FROM query_cache")
+    return {term: _msgpack_load(data) for term, data in idx._idx_cursor.fetchall()}
+
+def _count_index_searches(idx: Index) -> list[str]:
+    searched = []
+    original = idx._search_index
+    def counting(subterm):
+        searched.append(subterm)
+        return original(subterm)
+    idx._search_index = counting
+    return searched
+
+def test_query_cache_updated_from_changed_documents(temp_dir: str):
+    _delete_temp_dir(temp_dir)
+    idx = Index(os.path.join(temp_dir, "cache_update"))
+    corpus = _Corpus(seed=1)
+    corpus.add(idx, range(1, 301))
+    for _progress in idx.index_documents():
+        pass
+
+    phrases = {corpus.random_phrase() for _ in range(60)}
+    for phrase in phrases:
+        idx.search_documents(phrase)
+        idx.delete_term_from_memory(phrase)
+    assert set(_cached_entries(idx)) == phrases
+
+    # older versions also cached two-word terms, which search never reads. refreshing the
+    # whole cache dropped them, and so must updating it
+    idx._idx_cursor.execute("INSERT INTO query_cache (term, data) VALUES (?, ?)", ("unread pair", msgpack.packb([1, 2])))
+    idx._index.commit()
+
+    # new documents, and new versions of existing ones (which can gain or lose a phrase)
+    corpus.add(idx, range(301, 401))
+    corpus.add(idx, range(1, 301, 3))
+    searched = _count_index_searches(idx)
+    for _progress in idx.index_documents():
+        pass
+
+    # every cached phrase was updated without searching the index
+    assert searched == []
+    entries = _cached_entries(idx)
+    assert set(entries) == phrases
+    for phrase in phrases:
+        assert entries[phrase] == corpus.brute_force(phrase), phrase
+        assert idx.search_documents(phrase) == corpus.brute_force(phrase), phrase
+
+    # the tracking tables are emptied once the cache is up to date
+    for table in ("query_cache_delta_terms", "query_cache_delta_docs", "query_cache_delta_matches"):
+        idx._idx_cursor.execute(f"SELECT COUNT(*) FROM {table}")
+        assert idx._idx_cursor.fetchone()[0] == 0
+
+    idx.close()
+    _delete_temp_dir(temp_dir)
+
+def test_query_cache_after_crashed_indexing_run(temp_dir: str):
+    _delete_temp_dir(temp_dir)
+    data_dir = os.path.join(temp_dir, "cache_crash")
+    idx = Index(data_dir)
+    corpus = _Corpus(seed=2)
+    corpus.add(idx, range(1, 301))
+    for _progress in idx.index_documents():
+        pass
+
+    tracked = {corpus.random_phrase() for _ in range(40)}
+    for phrase in tracked:
+        idx.search_documents(phrase)
+        idx.delete_term_from_memory(phrase)
+
+    # crash right after step 1: documents are indexed but the shards aren't defragmented
+    corpus.add(idx, range(301, 401))
+    corpus.add(idx, range(1, 301, 4))
+    for progress in idx.index_documents():
+        if progress >= 0.25:
+            break
+    idx.close()
+
+    # a phrase cached before the run resumes, from an index missing the new documents
+    idx = Index(data_dir)
+    late = next(p for p in iter(corpus.random_phrase, None) if p not in tracked)
+    idx.search_documents(late)
+    idx.delete_term_from_memory(late)
+
+    # more documents arrive, then the run is resumed
+    corpus.add(idx, range(401, 451))
+    searched = _count_index_searches(idx)
+    for _progress in idx.index_documents():
+        pass
+
+    # only the phrase cached mid-run had to be searched again
+    assert set(searched) <= set(util.get_subterms(late)) | {late}
+    entries = _cached_entries(idx)
+    assert set(entries) == tracked | {late}
+    for phrase in entries:
+        assert entries[phrase] == corpus.brute_force(phrase), phrase
+
+    idx.close()
+    _delete_temp_dir(temp_dir)
+
+def test_query_cache_after_crashed_run_without_tracking(temp_dir: str):
+    _delete_temp_dir(temp_dir)
+    data_dir = os.path.join(temp_dir, "cache_crash_untracked")
+    idx = Index(data_dir)
+    corpus = _Corpus(seed=3)
+    corpus.add(idx, range(1, 301))
+    for _progress in idx.index_documents():
+        pass
+
+    # the cache is empty, so the run tracks nothing; it crashes after step 1
+    corpus.add(idx, range(301, 401))
+    for progress in idx.index_documents():
+        if progress >= 0.25:
+            break
+    idx.close()
+
+    # phrases cached before the rerun miss the documents that were never checked for them
+    idx = Index(data_dir)
+    phrases = {corpus.random_phrase() for _ in range(30)}
+    for phrase in phrases:
+        idx.search_documents(phrase)
+        idx.delete_term_from_memory(phrase)
+    for _progress in idx.index_documents():
+        pass
+
+    entries = _cached_entries(idx)
+    assert set(entries) == phrases
+    for phrase in phrases:
+        assert entries[phrase] == corpus.brute_force(phrase), phrase
+
+    idx.close()
+    _delete_temp_dir(temp_dir)
+
+def test_query_cache_document_revised_again_before_resumed_run(temp_dir: str):
+    _delete_temp_dir(temp_dir)
+    data_dir = os.path.join(temp_dir, "cache_revised_twice")
+    idx = Index(data_dir)
+    corpus = _Corpus(seed=4)
+    corpus.add(idx, range(1, 101))
+    corpus.set_text(idx, 2, "", "nothing to see")
+    for _progress in idx.index_documents():
+        pass
+
+    phrase = "alpha beta gamma"
+    idx.search_documents(phrase)
+    idx.delete_term_from_memory(phrase)
+
+    # doc 2 gains the phrase, and the run crashes after step 1
+    corpus.set_text(idx, 2, "", "alpha beta gamma")
+    corpus.add(idx, range(101, 151))
+    for progress in idx.index_documents():
+        if progress >= 0.25:
+            break
+    idx.close()
+
+    # doc 2 is revised again to drop the phrase before the run is resumed
+    idx = Index(data_dir)
+    corpus.set_text(idx, 2, "", "nothing to see again")
+    for _progress in idx.index_documents():
+        pass
+
+    # the match from the middle version must not stay in the cache
+    assert _cached_entries(idx)[phrase] == corpus.brute_force(phrase) == set()
+
+    idx.close()
+    _delete_temp_dir(temp_dir)
+
+def test_query_cache_unreadable_entry(temp_dir: str):
+    _delete_temp_dir(temp_dir)
+    idx = Index(os.path.join(temp_dir, "cache_unreadable"))
+    corpus = _Corpus(seed=5)
+    corpus.add(idx, range(1, 301))
+    for _progress in idx.index_documents():
+        pass
+
+    phrases = sorted({corpus.random_phrase() for _ in range(30)})
+    for phrase in phrases:
+        idx.search_documents(phrase)
+        idx.delete_term_from_memory(phrase)
+
+    # one entry can't be decoded; it is searched again instead of updated
+    broken = phrases[0]
+    idx._idx_cursor.execute("UPDATE query_cache SET data = ? WHERE term = ?", (b"\xc1", broken))
+    idx._index.commit()
+
+    corpus.add(idx, range(301, 401))
+    corpus.add(idx, range(1, 301, 3))
+    searched = _count_index_searches(idx)
+    for _progress in idx.index_documents():
+        pass
+
+    assert broken in searched
+    assert set(searched) <= set(util.get_subterms(broken)) | {broken}
+    entries = _cached_entries(idx)
+    assert set(entries) == set(phrases)
+    for phrase in phrases:
+        assert entries[phrase] == corpus.brute_force(phrase), phrase
+
+    idx.close()
+    _delete_temp_dir(temp_dir)
+
+@pytest.mark.parametrize("crash_at", [0.80, 0.95])
+def test_query_cache_after_crash_during_step_4(temp_dir: str, crash_at: float):
+    _delete_temp_dir(temp_dir)
+    data_dir = os.path.join(temp_dir, "cache_crash_step_4")
+    idx = Index(data_dir)
+    corpus = _Corpus(seed=6)
+    corpus.add(idx, range(1, 301))
+    for _progress in idx.index_documents():
+        pass
+
+    phrases = {corpus.random_phrase() for _ in range(50)}
+    for phrase in phrases:
+        idx.search_documents(phrase)
+        idx.delete_term_from_memory(phrase)
+
+    # the run crashes partway through updating the cache. step 4 commits as it goes, so
+    # some entries are already updated: commit what was written, as a periodic commit would
+    corpus.add(idx, range(301, 341))
+    corpus.add(idx, range(1, 301, 4))
+    for progress in idx.index_documents():
+        if progress >= crash_at:
+            break
+    idx._index.commit()
+    idx.close()
+
+    # the rerun updates every entry again. that's safe: updating twice gives the same result
+    idx = Index(data_dir)
+    searched = _count_index_searches(idx)
+    for _progress in idx.index_documents():
+        pass
+
+    assert searched == []
+    entries = _cached_entries(idx)
+    assert set(entries) == phrases
+    for phrase in phrases:
+        assert entries[phrase] == corpus.brute_force(phrase), phrase
+    for table in ("query_cache_delta_terms", "query_cache_delta_docs", "query_cache_delta_matches"):
+        idx._idx_cursor.execute(f"SELECT COUNT(*) FROM {table}")
+        assert idx._idx_cursor.fetchone()[0] == 0
+
+    idx.close()
+    _delete_temp_dir(temp_dir)
 
 def _delete_temp_dir(temp_dir: str):
     if os.path.exists(temp_dir):
