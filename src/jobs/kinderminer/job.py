@@ -21,28 +21,12 @@ def run_kinderminer_job(params: KinderMinerJobParams) -> list[dict]:
     results = []
     for b_i, b_term in enumerate(params.b_terms):
         for a_i, a_term in enumerate(params.a_terms):
-            result = km.kinderminer_search(
-                idx, 
-                a_term, 
-                b_term,
-                censor_year_lower=params.censor_year_lower,
-                censor_year_upper=params.censor_year_upper,
-                return_pmids=params.return_pmids,
-                top_n_articles_most_cited=params.top_n_articles_most_cited,
-                top_n_articles_most_recent=params.top_n_articles_most_recent,
-                top_n_articles_highest_impact_factor=params.top_n_articles_highest_impact_factor,
-                scoring=params.scoring,
-            )
-
-            if kg and result['ab_pvalue'] <= params.rel_pvalue_cutoff:
-                result['ab_relationship'] = kg.get_relationships(a_term, b_term, params.censor_year_lower, params.censor_year_upper, idx)
-
-            results.append(result)
-            report_progress(_calculate_progress(b_i + 1, len(params.b_terms)))
+            results.append(search(idx, params, a_term, b_term))
+            report_progress(SEARCH_PROGRESS * _calculate_progress(b_i + 1, len(params.b_terms)))
 
         idx.delete_term_from_memory(b_term)
 
-    results.sort(key=lambda ab: ab['ab_pred_score'], reverse=True)
+    _score_and_sort(results, params, idx, kg)
 
     if kg:
         kg.close()
@@ -72,31 +56,15 @@ def _run_paired_km(params: KinderMinerJobParams) -> list[dict]:
     results = []
     for i, a_term in enumerate(params.a_terms):
         b_term = params.b_terms[i]
-        result = km.kinderminer_search(
-            idx, 
-            a_term, 
-            b_term,
-            censor_year_lower=params.censor_year_lower,
-            censor_year_upper=params.censor_year_upper,
-            return_pmids=params.return_pmids,
-            top_n_articles_most_cited=params.top_n_articles_most_cited,
-            top_n_articles_most_recent=params.top_n_articles_most_recent,
-            top_n_articles_highest_impact_factor=params.top_n_articles_highest_impact_factor,
-            scoring=params.scoring,
-        )
-
-        if kg and result['ab_pvalue'] <= params.rel_pvalue_cutoff:
-            result['ab_relationship'] = kg.get_relationships(a_term, b_term, params.censor_year_lower, params.censor_year_upper, idx)
-
-        results.append(result)
-        report_progress(_calculate_progress(i + 1, len(params.b_terms)))
+        results.append(search(idx, params, a_term, b_term))
+        report_progress(SEARCH_PROGRESS * _calculate_progress(i + 1, len(params.b_terms)))
 
         if a_term not in repeat_terms:
             idx.delete_term_from_memory(a_term)
         if b_term not in repeat_terms:
             idx.delete_term_from_memory(b_term)
 
-    results.sort(key=lambda ab: ab['ab_pred_score'], reverse=True)
+    _score_and_sort(results, params, idx, kg)
 
     if kg:
         kg.close()
@@ -105,7 +73,37 @@ def _run_paired_km(params: KinderMinerJobParams) -> list[dict]:
     report_progress(1.0)
     return results
 
-def _calculate_progress(b_complete: int, b_total: int) -> float:
-    progress = b_complete / b_total
+def search(idx: Index, params: KinderMinerJobParams, a_term: str | None, b_term: str | None, c_term: str | None = None) -> dict:
+    """kinderminer_search with the job's settings. The result is not scored yet (see km.score_results)."""
+    return km.kinderminer_search(
+        idx,
+        a_term,
+        b_term,
+        c_term,
+        censor_year_lower=params.censor_year_lower,
+        censor_year_upper=params.censor_year_upper,
+        return_pmids=params.return_pmids,
+        top_n_articles_most_cited=params.top_n_articles_most_cited,
+        top_n_articles_most_recent=params.top_n_articles_most_recent,
+        top_n_articles_highest_impact_factor=params.top_n_articles_highest_impact_factor,
+    )
+
+def _score_and_sort(results: list[dict], params: KinderMinerJobParams, idx: Index, kg: KnowledgeGraph | None) -> None:
+    """Score every A-B pair at once (far faster than per pair), look up knowledge-graph
+    relationships for the hits, and sort by prediction score, best first."""
+    km.score_results(results, params.scoring)
+    report_progress(SEARCH_PROGRESS)
+    if kg:
+        hits = [result for result in results if result['ab_pvalue'] <= params.rel_pvalue_cutoff]
+        for i, result in enumerate(hits):
+            result['ab_relationship'] = kg.get_relationships(result['a_term'], result['b_term'], params.censor_year_lower, params.censor_year_upper, idx)
+            report_progress(SEARCH_PROGRESS + (1 - SEARCH_PROGRESS) * _calculate_progress(i + 1, len(hits)))
+    results.sort(key=lambda ab: ab['ab_pred_score'], reverse=True)
+
+# share of the progress bar for searching, before scoring and knowledge-graph lookups
+SEARCH_PROGRESS = 0.95
+
+def _calculate_progress(complete: int, total: int) -> float:
+    progress = complete / total
     progress = min(max(progress, 0.0), 0.9999)
     return progress
