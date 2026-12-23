@@ -130,6 +130,44 @@ def test_gc_paused_restores_the_collector():
     finally:
         gc.enable()
 
+def test_index_document_matches_one_ngram_at_a_time():
+    """index_document gives the same index (keys in the same order, same PMIDs and positions) as
+    placing every unigram and bi-gram one at a time, the way it used to."""
+    import random
+    from src.indexing import indexing_util as util
+
+    def reference(doc, index):
+        def place(ngram, pos, pmid):
+            if ' ' not in ngram:
+                index.setdefault(ngram, set()).add(pmid)
+            else:
+                index.setdefault(ngram, dict()).setdefault(pmid, []).append(pos)
+        tokens = util._tokenize_text(doc.title, keep_logical_operators=False)
+        for i, token in enumerate(tokens):
+            for k in range(i + 1, min(len(tokens) + 1, i + 3)):
+                place(' '.join(tokens[i:k]), i, doc.pmid)
+        if not tokens:
+            i = 0
+        tokens = util._tokenize_text(doc.abstract, keep_logical_operators=False)
+        for j, token in enumerate(tokens):
+            for k in range(j + 1, min(len(tokens) + 1, j + 3)):
+                place(' '.join(tokens[j:k]), i + j + 2, doc.pmid)
+
+    rng = random.Random(1)
+    words = ["the", "of", "cell", "Cell", "p53", "snake_case", "α-helix", "r²", "the the"]
+    def text():
+        return rng.choice(["", " ", "x"]) if rng.random() < 0.2 else " ".join(rng.choice(words) for _ in range(rng.randint(1, 40)))
+    new, old = {}, {}
+    for pmid in range(1, 300):
+        doc = Document(pmid=pmid, pub_year=2000, title=text(), abstract=text(), origin="x")
+        util.index_document(doc, new)
+        reference(doc, old)
+    assert list(new) == list(old)
+    for ngram in old:
+        assert new[ngram] == old[ngram]
+        if isinstance(old[ngram], dict):
+            assert list(new[ngram].items()) == list(old[ngram].items())
+
 def test_indexing(temp_dir: str):
     # clean up any existing temp data
     _delete_temp_dir(temp_dir)
