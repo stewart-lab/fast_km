@@ -1084,19 +1084,27 @@ class Index():
 
             # each PMID should only be observed once.
             # if it is observed >1 time, we need to figure out which version is correct.
-            # the rows just written hold each incoming PMID once, and the other rows were
-            # consistent before this merge, so a duplicate is an incoming PMID that another row
-            # also holds (e.g. a revised document's n-gram that its old version had too). only
-            # rows whose bytes can hold an incoming PMID are decoded: a common n-gram has many
-            # rows, and decoding all of them for every merge was much of the time this step took.
+            # the other rows were consistent before this merge, so a duplicate is an incoming PMID
+            # that two rows hold: one row not written now (e.g. a revised document's n-gram that
+            # its old version had too), or two of the rows just written (a merge split over
+            # several rows can put a revised document's old version, from the active row, in one,
+            # and its new version, from a later fragment, in another). only rows whose bytes can
+            # hold an incoming PMID are decoded: a common n-gram has many rows, and decoding all
+            # of them for every merge was much of the time this step took.
             written_uuids = {defragmented_row[0] for defragmented_row in defragmented_rows}
             shard_cursor.execute(f'''SELECT * FROM {shard} WHERE ngram = ?''', (ngram,))
             rows = shard_cursor.fetchall()
             duplicate_pmids = set[int]()
+            seen_in_written = set[int]()
             for row in rows:
-                if row[0] in written_uuids or not incoming_pmids or not _row_may_contain(row[2], incoming_pmids):
+                if not incoming_pmids or not _row_may_contain(row[2], incoming_pmids):
                     continue
-                duplicate_pmids.update(incoming_pmids.intersection(_msgpack_load(row[2])))
+                in_row = incoming_pmids.intersection(_msgpack_load(row[2]))
+                if row[0] in written_uuids:
+                    duplicate_pmids.update(in_row & seen_in_written)
+                    seen_in_written.update(in_row)
+                else:
+                    duplicate_pmids.update(in_row)
 
             if not duplicate_pmids:
                 # data integrity for this n-gram is OK, no duplicate PMIDs found
