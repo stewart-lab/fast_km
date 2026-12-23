@@ -997,10 +997,11 @@ class Index():
         """Delete PMIDs from an n-gram's data in the (defragmented) shard."""
         shard = _ngram_to_shard_name(ngram)
         self._idx_cursor.execute(f'''SELECT uuid, data FROM {shard} WHERE ngram = ?''', (ngram,))
+        keys = _pmid_keys(pmids)
         for row_uuid, data in self._idx_cursor.fetchall():
             # most rows of a common n-gram hold none of the PMIDs; checking the bytes is far
             # cheaper than decoding the row
-            if not _row_may_contain(data, pmids):
+            if not _row_may_contain(data, keys):
                 continue
             decoded = _msgpack_load(data)
             in_row = pmids.intersection(decoded)
@@ -1103,8 +1104,9 @@ class Index():
             seen_in_written = set[int]()
             pmid_to_keeper = dict[int, int]()  # PMID -> position in written_order of the row that keeps it
             decoded_rows = dict[str, set[int] | dict[int, list[int]]]()
+            incoming_keys = _pmid_keys(incoming_pmids)  # once for all of the n-gram's rows
             for row_uuid, data in rows:
-                if not incoming_pmids or not _row_may_contain(data, incoming_pmids):
+                if not _row_may_contain(data, incoming_keys):
                     continue
                 decoded = _msgpack_load(data)
                 in_row = incoming_pmids.intersection(decoded)
@@ -1210,17 +1212,31 @@ def _evaluate_composite_term(composite_term: str, pmids: dict[str, set[int]]) ->
         print(f"Error evaluating composite term '{composite_term}': {e}")
         return set()
     
-def _row_may_contain(data: bytes, pmids: set[int]) -> bool:
+def _pmid_keys(pmids: set[int]) -> np.ndarray | None:
+    """The PMIDs, sorted, for _row_may_contain to check many rows against. None if one of them
+    isn't written as 0xce plus 4 bytes, so every row has to be decoded to find out."""
+    if pmids and (min(pmids) < 0x10000 or max(pmids) >= 2**32):
+        return None
+    return np.sort(np.fromiter(pmids, dtype=np.uint32, count=len(pmids)))
+
+def _row_may_contain(data: bytes, pmids: set[int] | np.ndarray | None) -> bool:
     """False only if none of the PMIDs is a key in this msgpack-encoded row. msgpack writes an
     integer key 0x10000 <= pmid < 2**32 as 0xce followed by its 4 big-endian bytes, so if the row
     has one of the PMIDs, its bytes contain that sequence. Other bytes can match by chance, which
-    only means the row is decoded."""
-    if min(pmids) < 0x10000 or max(pmids) >= 2**32:
+    only means the row is decoded. pmids can be a set, or _pmid_keys of one, which is much faster
+    when checking several rows against the same PMIDs."""
+    keys = pmids if pmids is None or isinstance(pmids, np.ndarray) else _pmid_keys(pmids)
+    if keys is None:
         return True  # encoded differently: decode the row to find out
+    if not keys.size:
+        return False
     row = np.frombuffer(data, dtype=np.uint8)
     at = np.flatnonzero(row[:-4] == 0xce) + 1
     candidates = (row[at].astype(np.uint32) << 24) | (row[at + 1].astype(np.uint32) << 16) | (row[at + 2].astype(np.uint32) << 8) | row[at + 3]
-    return bool(np.isin(candidates, np.fromiter(pmids, dtype=np.uint32, count=len(pmids))).any())
+    # binary search of the sorted PMIDs: much faster than np.isin, which sorts both every time
+    i = np.searchsorted(keys, candidates)
+    np.minimum(i, keys.size - 1, out=i)
+    return bool((keys[i] == candidates).any())
 
 def _msgpack_load(data: bytes) -> set[int] | dict[int, list[int]]:
     decoded = msgpack.loads(data, strict_map_key=False)
