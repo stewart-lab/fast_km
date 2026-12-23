@@ -18,6 +18,11 @@ def test_tokenization():
     assert "brown fox" not in tokens
     assert "brown fox jumped" not in tokens
 
+def test_tokenization_keeps_superscripts_and_subscripts():
+    """The index was built with re's word characters, which include superscripts and subscripts."""
+    assert util._tokenize_text("Pearson r² and IC₅₀ of χ² tests", keep_logical_operators=False) == ["pearson", "r²", "and", "ic₅₀", "of", "χ²", "tests"]
+    assert util._tokenize_text("r² & (cm²|χ²)", keep_logical_operators=True) == ["r²", "&", "(", "cm²", "|", "χ²", ")"]
+
 def test_sanitize_term():
     term = "my_search & term"
     sanitized = util.sanitize_term_for_search(term, keep_logical_operators=True)
