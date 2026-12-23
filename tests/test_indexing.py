@@ -262,10 +262,20 @@ def test_row_may_contain():
         row = index_mod._msgpack_dump(data)
         present = set(rng.sample(pmids, rng.randint(1, min(5, len(pmids)))))
         absent = {rng.randrange(1, 45_000_000) for _ in range(5)} - set(pmids)
-        assert index_mod._row_may_contain(row, present)
-        assert index_mod._row_may_contain(row, present | absent)
+        for check in (lambda p: p, index_mod._pmid_keys):  # a set, or the sorted keys of one
+            assert index_mod._row_may_contain(row, check(present))
+            assert index_mod._row_may_contain(row, check(present | absent))
     # small PMIDs are encoded differently; the check doesn't rule them out
     assert index_mod._row_may_contain(index_mod._msgpack_dump({5, 70_000}), {12})
+    assert index_mod._row_may_contain(index_mod._msgpack_dump({5, 70_000}), index_mod._pmid_keys({12}))
+    # PMIDs that aren't in the row are ruled out, below, between and above the ones that are
+    row = index_mod._msgpack_dump({70_000, 80_000, 90_000})
+    for absent in ({65_536}, {75_000}, {95_000}, {69_999, 89_999}, {4_000_000_000}):
+        assert not index_mod._row_may_contain(row, absent)
+        assert not index_mod._row_may_contain(row, index_mod._pmid_keys(absent))
+    assert index_mod._row_may_contain(row, index_mod._pmid_keys({75_000, 90_000}))
+    # nothing to look for
+    assert not index_mod._row_may_contain(index_mod._msgpack_dump({70_000}), set())
 
 def _n_encoded_entries(data: bytes) -> int:
     """Entries in an encoded row as written, counting a repeated PMID each time (decoding a map
