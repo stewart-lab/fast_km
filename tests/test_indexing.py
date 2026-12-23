@@ -4,6 +4,13 @@ import src.indexing.indexing_util as util
 from src.documents.document import Document
 from src.indexing.index import Index
 
+@pytest.fixture(autouse=True)
+def _defragment_in_this_process(monkeypatch):
+    """Defragment in the test's own process (starting worker processes for every small index would
+    make the suite much slower). The tests that run it in parallel set INDEXING_WORKERS again."""
+    import src.indexing.index as index_mod
+    monkeypatch.setattr(index_mod, "INDEXING_WORKERS", 1)
+
 @pytest.fixture
 def temp_dir():
     return os.path.join(os.getcwd(), "tests", "tmp")
@@ -461,7 +468,8 @@ class _CrashBetweenCommits:
         idx_conn, corpus_conn = idx._index, idx._corpus
         idx._index, idx._corpus = _Index(), _Corpus()
 
-def test_revised_after_crashes_with_multi_row_ngrams(temp_dir: str, monkeypatch):
+@pytest.mark.parametrize("workers", [1, 3])
+def test_revised_after_crashes_with_multi_row_ngrams(temp_dir: str, monkeypatch, workers: int):
     """Ron's stress test (#107), made small enough for the suite: n-grams that span several shard
     rows ('the', 'of the'), PMIDs below 65,536 (never byte-checked, always decoded) as well as
     large ones spread over several documents_XXm tables, a run that stops after step 1 followed by
@@ -472,6 +480,7 @@ def test_revised_after_crashes_with_multi_row_ngrams(temp_dir: str, monkeypatch)
     _delete_temp_dir(temp_dir)
     monkeypatch.setattr(index_mod, "MAX_ROW_BYTES", 1_000)
     monkeypatch.setattr(index_mod, "VERSION_CONFLICT_BATCH_SIZE", 7)
+    monkeypatch.setattr(index_mod, "INDEXING_WORKERS", workers)
     rng = random.Random(107)
     words = ["cell", "growth", "tumor", "patients", "alpha", "beta"]
     def version(pmid, year, common=True):
@@ -530,6 +539,42 @@ def test_revised_after_crashes_with_multi_row_ngrams(temp_dir: str, monkeypatch)
     assert idx._corpus_cursor.fetchone()[0] == 0
     idx.close()
     fresh.close()
+    _delete_temp_dir(temp_dir)
+
+def test_parallel_defragmenting_matches_serial(temp_dir: str, monkeypatch):
+    """Defragmenting with worker processes writes exactly the rows defragmenting in one process does
+    (apart from the random UUIDs of new rows), including revised documents and multi-row n-grams."""
+    import random
+    import src.indexing.index as index_mod
+    _delete_temp_dir(temp_dir)
+    monkeypatch.setattr(index_mod, "MAX_ROW_BYTES", 300)
+    rng = random.Random(42)
+    words = ["cancer", "of", "the", "cervix", "cell", "growth", "in", "patients", "alpha", "beta"]
+    def docs(pmids, year):
+        return [Document(pmid=p, pub_year=year, title=" ".join(rng.choice(words) for _ in range(4)),
+                         abstract=" ".join(rng.choice(words) for _ in range(30)), origin=f"{year}.xml") for p in pmids]
+    pmids = [m * 1_000_000 + k for m in range(30, 34) for k in range(1, 61)] + list(range(1, 41))
+    v1, v2 = docs(pmids, 2020), docs(rng.sample(pmids, 90), 2021)
+
+    def build(workers):
+        monkeypatch.setattr(index_mod, "INDEXING_WORKERS", workers)
+        idx = Index(os.path.join(temp_dir, f"workers_{workers}"))
+        for batch in (v1, v2):
+            idx.add_or_update_documents(batch)
+            for _ in idx.index_documents():
+                pass
+        rows = {}
+        for shard in idx._get_tables("shard_%"):
+            for ngram, data, size in idx._index.execute(f"SELECT ngram, data, size FROM {shard} ORDER BY ngram, size, data"):
+                rows.setdefault(ngram, []).append((index_mod._msgpack_load(data), size))
+        data = _all_ngram_data(idx)
+        idx.close()
+        return rows, data
+
+    serial_rows, serial_data = build(1)
+    parallel_rows, parallel_data = build(3)
+    assert parallel_data == serial_data
+    assert parallel_rows == serial_rows
     _delete_temp_dir(temp_dir)
 
 def _delete_temp_dir(temp_dir: str):
