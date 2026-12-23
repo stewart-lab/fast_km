@@ -268,12 +268,16 @@ def test_row_may_contain():
     assert index_mod._row_may_contain(index_mod._msgpack_dump({5, 70_000}), {12})
 
 def _all_ngram_data(idx):
-    """Every n-gram's merged PMID (and position) data across its shard rows."""
+    """Every n-gram's merged PMID (and position) data across its shard rows. Checks that no PMID
+    is in an n-gram twice, in one row or in two."""
+    import msgpack
     import src.indexing.index as index_mod
     out = {}
     for shard in idx._get_tables("shard_%"):
         for ngram, data in idx._index.execute(f"SELECT ngram, data FROM {shard}"):
             decoded = index_mod._msgpack_load(data)
+            n_entries = len(msgpack.loads(data, strict_map_key=False))
+            assert n_entries == len(decoded), f"a PMID is in one row of {ngram!r} more than once"
             merged = out.setdefault(ngram, set() if isinstance(decoded, set) else {})
             for pmid in decoded:
                 assert pmid not in merged, f"PMID {pmid} is in more than one row of {ngram!r}"

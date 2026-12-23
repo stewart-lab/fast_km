@@ -1083,7 +1083,6 @@ class Index():
                 continue
 
             # each PMID should only be observed once.
-            # if it is observed >1 time, we need to figure out which version is correct.
             # the other rows were consistent before this merge, so a duplicate is an incoming PMID
             # that two rows hold: one row not written now (e.g. a revised document's n-gram that
             # its old version had too), or two of the rows just written (a merge split over
@@ -1091,18 +1090,34 @@ class Index():
             # and its new version, from a later fragment, in another). only rows whose bytes can
             # hold an incoming PMID are decoded: a common n-gram has many rows, and decoding all
             # of them for every merge was much of the time this step took.
-            written_uuids = {defragmented_row[0] for defragmented_row in defragmented_rows}
-            shard_cursor.execute(f'''SELECT * FROM {shard} WHERE ngram = ?''', (ngram,))
+            # the newest data for a PMID is in the rows just written: fragments are always newer
+            # than the shard's other rows (they're defragmented in the same run that wrote them,
+            # or, after a crash, in the next one), and within this merge a later row holds a
+            # later fragment. so each duplicate is kept in the last written row that holds it and
+            # removed from every other row. (no document has to be read and indexed again, which
+            # for revised documents was most of the time this step took.)
+            written_order = {defragmented_row[0]: i for i, defragmented_row in enumerate(defragmented_rows)}
+            shard_cursor.execute(f'''SELECT uuid, data FROM {shard} WHERE ngram = ?''', (ngram,))
             rows = shard_cursor.fetchall()
             duplicate_pmids = set[int]()
             seen_in_written = set[int]()
-            for row in rows:
-                if not incoming_pmids or not _row_may_contain(row[2], incoming_pmids):
+            pmid_to_keeper = dict[int, int]()  # PMID -> position in written_order of the row that keeps it
+            decoded_rows = dict[str, set[int] | dict[int, list[int]]]()
+            for row_uuid, data in rows:
+                if not incoming_pmids or not _row_may_contain(data, incoming_pmids):
                     continue
-                in_row = incoming_pmids.intersection(_msgpack_load(row[2]))
-                if row[0] in written_uuids:
+                decoded = _msgpack_load(data)
+                in_row = incoming_pmids.intersection(decoded)
+                if not in_row:
+                    continue
+                decoded_rows[row_uuid] = decoded
+                if row_uuid in written_order:
                     duplicate_pmids.update(in_row & seen_in_written)
                     seen_in_written.update(in_row)
+                    order = written_order[row_uuid]
+                    for pmid in in_row:
+                        if pmid_to_keeper.get(pmid, -1) < order:
+                            pmid_to_keeper[pmid] = order
                 else:
                     duplicate_pmids.update(in_row)
 
@@ -1110,58 +1125,18 @@ class Index():
                 # data integrity for this n-gram is OK, no duplicate PMIDs found
                 continue
 
-            # delete the duplicate PMID data from all rows for this n-gram
-            for row in rows:
-                _uuid = row[0]
-                ngram = row[1]
-                data = row[2]
-                size = row[3]
-
-                if not _row_may_contain(data, duplicate_pmids):
+            # delete each duplicate PMID from every row but the one that keeps it
+            for row_uuid, decoded in decoded_rows.items():
+                order = written_order.get(row_uuid)
+                to_delete = [pmid for pmid in duplicate_pmids.intersection(decoded) if pmid_to_keeper[pmid] != order]
+                if not to_delete:
                     continue
-                decoded = _msgpack_load(data)
-                is_updated_row = False
-
-                for pmid in duplicate_pmids:
-                    if pmid in decoded:
-                        if isinstance(decoded, set):
-                            decoded.remove(pmid)
-                        else:
-                            del decoded[pmid]
-                        is_updated_row = True
-
-                if not is_updated_row:
-                    continue
-
-                encoded = _msgpack_dump(decoded)
-                shard_cursor.execute(f'''UPDATE {shard} SET data = ? WHERE uuid = ?''', (encoded, _uuid))
-            
-            # fetch a shard row for this ngram (doesn't really matter which row)
-            shard_cursor.execute(f'''SELECT * FROM {shard} WHERE ngram = ?''', (ngram,))
-            row = shard_cursor.fetchone()
-            _uuid = row[0]
-            data = row[2]
-            decoded = _msgpack_load(data)
-
-            # re-index these PMIDs so the data is correct
-            temp_index = dict()
-            for pmid in duplicate_pmids:
-                temp_index.clear()
-
-                # get the canonical version of this document and re-index it
-                doc_table = _pmid_to_table_name(pmid)
-                self._corpus_cursor.execute(f'''SELECT title, abstract FROM {doc_table} WHERE pmid = ?''', (pmid,))
-                doc_row = self._corpus_cursor.fetchone()
-                indexed_doc = Document(pmid=pmid, pub_year=0, title=doc_row[0], abstract=doc_row[1], origin='')
-                util.index_document(indexed_doc, temp_index)
-
-                # update the shard row with correct data
-                correct_ngram_data = temp_index.get(ngram, set() if util.get_ngram_n(ngram) == 1 else dict())
-                decoded.update(correct_ngram_data)
-            
-            encoded = _msgpack_dump(decoded)
-            shard_cursor.execute(f'''UPDATE {shard} SET data = ? WHERE uuid = ?''', (encoded, _uuid))
-            
+                for pmid in to_delete:
+                    if isinstance(decoded, set):
+                        decoded.remove(pmid)
+                    else:
+                        del decoded[pmid]
+                shard_cursor.execute(f'''UPDATE {shard} SET data = ? WHERE uuid = ?''', (_msgpack_dump(decoded), row_uuid))
 
         # commit the changes to the shard
         self._index.commit()
