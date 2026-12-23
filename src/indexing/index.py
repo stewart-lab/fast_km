@@ -442,8 +442,10 @@ class Index():
             for shard, rows in self._rows_without_pmids(by_shard):
                 self._idx_cursor.executemany(f'''UPDATE {shard} SET data = ? WHERE uuid = ?''', rows)
                 n_done += len(by_shard[shard])
-                done = batch_start + len(batch) * n_done / len(deleted_ngram_pmids)
-                yield done / len(conflict_pmids) * 0.25 + 0.5
+                if n_done < len(deleted_ngram_pmids):
+                    # the batch is done when it's committed, below
+                    done = batch_start + len(batch) * n_done / len(deleted_ngram_pmids)
+                    yield done / len(conflict_pmids) * 0.25 + 0.5
 
             # update document_versions table so there's no 'is_indexed' mismatch anymore
             for pmid in batch:
