@@ -578,6 +578,39 @@ def test_parallel_indexing_matches_serial(temp_dir: str, monkeypatch):
     assert parallel_rows == serial_rows
     _delete_temp_dir(temp_dir)
 
+def test_parallel_fragments_match_serial(temp_dir: str, monkeypatch):
+    """Tokenizing batches in worker processes writes the same fragments, in the same order, as
+    tokenizing them in one process, so a document's newest version is still merged last."""
+    import random
+    import src.indexing.index as index_mod
+    _delete_temp_dir(temp_dir)
+    monkeypatch.setattr(index_mod, "DOCUMENT_BATCH_SIZE", 23)
+    rng = random.Random(7)
+    words = ["cancer", "of", "the", "cervix", "cell", "growth", "in", "patients", "alpha", "beta"]
+    docs = [Document(pmid=p, pub_year=2020, title=" ".join(rng.choice(words) for _ in range(4)),
+                     abstract=" ".join(rng.choice(words) for _ in range(30)), origin="x.xml")
+            for p in [m * 1_000_000 + k for m in range(30, 33) for k in range(1, 101)]]
+
+    def fragments(workers):
+        monkeypatch.setattr(index_mod, "INDEXING_WORKERS", workers)
+        idx = Index(os.path.join(temp_dir, f"workers_{workers}"))
+        idx.add_or_update_documents(docs)
+        for progress in idx.index_documents():
+            if progress >= 0.25:
+                break
+        tables = {t: idx._index.execute(f"SELECT ngram, data FROM {t} ORDER BY rowid").fetchall()
+                  for t in idx._get_tables("fragmented_%")}
+        indexed = idx._corpus.execute("SELECT COUNT(*) FROM documents_30m WHERE is_indexed = 1").fetchone()[0]
+        idx.close()
+        return tables, indexed
+
+    serial, n_serial = fragments(1)
+    parallel, n_parallel = fragments(3)
+    assert n_serial == n_parallel == 100
+    assert sum(len(rows) for rows in serial.values()) > 0
+    assert parallel == serial
+    _delete_temp_dir(temp_dir)
+
 def _delete_temp_dir(temp_dir: str):
     if os.path.exists(temp_dir):
         for root, dirs, files in os.walk(temp_dir, topdown=False):

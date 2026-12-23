@@ -1,5 +1,6 @@
 import os
 import time
+import collections
 import multiprocessing
 from concurrent.futures import ProcessPoolExecutor
 from itertools import groupby
@@ -18,6 +19,9 @@ import src.global_vars as gvars
 # revised documents whose old n-grams are deleted together (see index_documents, step 3).
 # a weekly update has ~20k; the cap only bounds memory for a much larger re-ingest.
 VERSION_CONFLICT_BATCH_SIZE = 50_000
+
+# documents indexed (step 1) and committed at a time; each batch writes one fragment per n-gram
+DOCUMENT_BATCH_SIZE = 30_000
 
 # a shard row that is full; new data for its n-gram goes into another row
 MAX_ROW_BYTES = 1_000_000
@@ -293,35 +297,18 @@ class Index():
             print("No documents to index, skipping building fragmented shards.")
 
         docs_indexed = 0
-        doc_batch_size = 30_000
+        doc_batch_size = DOCUMENT_BATCH_SIZE
         for doc_table in doc_tables_need_indexing:
-            # index the documents in this table
+            # index the documents in this table. batches are tokenized in worker processes (see
+            # INDEXING_WORKERS), a few ahead of the one being written; they're written in order,
+            # so the fragments are the same as tokenizing them here
             self._corpus_cursor.execute(f'''SELECT pmid, pub_year, title, abstract, origin FROM {doc_table} WHERE is_indexed = 0''')
-            while True:
-                batch = self._corpus_cursor.fetchmany(doc_batch_size)
-                if not batch:
-                    break
-
-                index_update = dict()
-                for doc_row in batch:
-                    doc = Document(pmid=doc_row[0], pub_year=doc_row[1], title=doc_row[2], abstract=doc_row[3], origin=doc_row[4])
-                    util.index_document(doc, index_update)
-
-                shard_to_ngrams = dict[str, list[str]]()
-                for ngram in index_update:
-                    fragmented_shard = _ngram_to_shard_name(ngram, get_fragmented_name=True)
-                    if fragmented_shard not in shard_to_ngrams:
-                        shard_to_ngrams[fragmented_shard] = []
-                    shard_to_ngrams[fragmented_shard].append(ngram)
-
-                for fragmented_shard in sorted(shard_to_ngrams.keys()):
-                    ngrams = shard_to_ngrams[fragmented_shard]
+            batches = iter(lambda: self._corpus_cursor.fetchmany(doc_batch_size), [])
+            for batch, fragments in _map_in_order(_encoded_fragments, ((batch,) for batch in batches), max_in_flight=INDEXING_WORKERS + 1, yield_args=True):
+                batch = batch[0]
+                for fragmented_shard, shard_fragments in fragments:
                     self._idx_cursor.execute(f'''CREATE TABLE IF NOT EXISTS {fragmented_shard} (ngram TEXT, data BLOB)''')
-
-                    for ngram in ngrams:
-                        data_fragment = index_update[ngram]
-                        data_fragment_encoded = _msgpack_dump(data_fragment)
-                        self._idx_cursor.execute(f'''INSERT INTO {fragmented_shard} (ngram, data) VALUES (?, ?)''', (ngram, data_fragment_encoded))
+                    self._idx_cursor.executemany(f'''INSERT INTO {fragmented_shard} (ngram, data) VALUES (?, ?)''', shard_fragments)
 
                 # mark the documents as indexed
                 update_cursor = self._corpus.cursor()
@@ -1024,28 +1011,9 @@ class Index():
         yield from self._map_shards(_defragmented_shard_rows, [(index_db, fragmented_shard, MAX_ROW_BYTES) for fragmented_shard in fragmented_shards])
 
     def _map_shards(self, function, args_per_shard: list[tuple]) -> Generator[tuple[str, list], None, None]:
-        """(shard argument, function(*args)) for each args in order; args[1] names the shard. With
-        INDEXING_WORKERS > 1 the calls run in other processes, a few shards ahead of the one the
-        caller is writing."""
-        n_workers = min(INDEXING_WORKERS, len(args_per_shard))
-        if n_workers <= 1:
-            for args in args_per_shard:
-                yield args[1], function(*args)
-            return
-
-        # spawn, not fork: this process has open SQLite connections, which a forked child must not use
-        with ProcessPoolExecutor(n_workers, mp_context=multiprocessing.get_context("spawn")) as pool:
-            # a bounded number of shards in flight, so finished ones can't pile up in memory
-            # waiting for the writer
-            pending = []
-            next_shard = 0
-            while next_shard < len(args_per_shard) or pending:
-                while next_shard < len(args_per_shard) and len(pending) < 2 * n_workers:
-                    args = args_per_shard[next_shard]
-                    pending.append((args[1], pool.submit(function, *args)))
-                    next_shard += 1
-                shard, future = pending.pop(0)
-                yield shard, future.result()
+        """(shard argument, function(*args)) for each args in order; args[1] names the shard."""
+        for args, result in _map_in_order(function, args_per_shard, max_in_flight=2 * INDEXING_WORKERS, yield_args=True):
+            yield args[1], result
 
     def _write_defragmented_shard(self, fragmented_shard: str, rows: list) -> None:
         """Write a shard's defragmented rows and drop its fragmented shard, in one transaction."""
@@ -1053,6 +1021,44 @@ class Index():
         self._idx_cursor.executemany(f'''INSERT INTO {shard} (uuid, ngram, data, size) VALUES (?, ?, ?, ?) ON CONFLICT (uuid) DO UPDATE SET ngram = EXCLUDED.ngram, data = EXCLUDED.data, size = EXCLUDED.size''', rows)
         self._idx_cursor.execute(f'''DROP TABLE IF EXISTS {fragmented_shard}''')
         self._index.commit()
+
+def _map_in_order(function, args_iterable, max_in_flight: int, yield_args: bool = False):
+    """function(*args) for each args in order, as (args, result) if yield_args. With INDEXING_WORKERS
+    > 1 the calls run in that many other processes, at most max_in_flight at a time (a few ahead of
+    the one the caller is handling, and few enough that finished ones can't pile up in memory).
+    args are only taken from args_iterable as there's room for them."""
+    args_iterator = iter(args_iterable)
+    if INDEXING_WORKERS <= 1:
+        for args in args_iterator:
+            result = function(*args)
+            yield (args, result) if yield_args else result
+        return
+
+    # spawn, not fork: this process has open SQLite connections, which a forked child must not use
+    with ProcessPoolExecutor(INDEXING_WORKERS, mp_context=multiprocessing.get_context("spawn")) as pool:
+        pending = collections.deque()
+        for args in args_iterator:
+            pending.append((args, pool.submit(function, *args)))
+            if len(pending) >= max_in_flight:
+                args, future = pending.popleft()
+                yield (args, future.result()) if yield_args else future.result()
+        while pending:
+            args, future = pending.popleft()
+            yield (args, future.result()) if yield_args else future.result()
+
+def _encoded_fragments(batch: list[tuple]) -> list[tuple[str, list[tuple[str, bytes]]]]:
+    """Index a batch of document rows (pmid, pub_year, title, abstract, origin): for each fragmented
+    shard, in order, its (ngram, encoded data) fragments. Can run in another process."""
+    index_update = dict()
+    for doc_row in batch:
+        doc = Document(pmid=doc_row[0], pub_year=doc_row[1], title=doc_row[2], abstract=doc_row[3], origin=doc_row[4])
+        util.index_document(doc, index_update)
+
+    shard_to_fragments = dict[str, list[tuple[str, bytes]]]()
+    for ngram, data_fragment in index_update.items():
+        fragmented_shard = _ngram_to_shard_name(ngram, get_fragmented_name=True)
+        shard_to_fragments.setdefault(fragmented_shard, []).append((ngram, _msgpack_dump(data_fragment)))
+    return sorted(shard_to_fragments.items())
 
 def _rows_without_pmids(index_db: str, shard: str, ngram_pmids: dict[str, set[int]]) -> list[tuple[bytes, str]]:
     """(data, uuid) for each of the shard's rows of these n-grams that holds any of the n-gram's
