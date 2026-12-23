@@ -1,5 +1,8 @@
 import os
 import time
+import multiprocessing
+from concurrent.futures import ProcessPoolExecutor
+from itertools import groupby
 import datetime
 from typing import Generator
 import uuid
@@ -18,6 +21,11 @@ VERSION_CONFLICT_BATCH_SIZE = 50_000
 
 # a shard row that is full; new data for its n-gram goes into another row
 MAX_ROW_BYTES = 1_000_000
+
+# processes that work out shards' new rows at the same time while indexing (see index_documents).
+# one process writes them all, since SQLite has one writer; the reading, decoding and merging that
+# take most of the time are spread out. 1 does everything in this process.
+INDEXING_WORKERS = min(8, os.cpu_count() or 1)
 
 MIN_CENSOR_YEAR = gvars.MIN_CENSOR_YEAR
 MAX_CENSOR_YEAR = gvars.MAX_CENSOR_YEAR
@@ -349,8 +357,8 @@ class Index():
             print("No shards to defragment.")
 
         n_defragmented = 0
-        for fragmented_shard in fragmented_shards:
-            self._defragment_shard(fragmented_shard)
+        for fragmented_shard, rows in self._defragmented_shards(fragmented_shards):
+            self._write_defragmented_shard(fragmented_shard, rows)
 
             # calculate progress for step 2
             n_defragmented += 1
@@ -1015,74 +1023,109 @@ class Index():
             self._idx_cursor.execute(f'''UPDATE {shard} SET data = ? WHERE uuid = ?''', (_msgpack_dump(decoded), row_uuid))
 
     def _defragment_shard(self, fragmented_shard: str) -> None:
+        """Merge a fragmented shard into its shard and drop it."""
+        rows = _defragmented_shard_rows(os.path.join(self.data_dir, "_index.db"), fragmented_shard, MAX_ROW_BYTES)
+        self._write_defragmented_shard(fragmented_shard, rows)
+
+    def _defragmented_shards(self, fragmented_shards: list[str]) -> Generator[tuple[str, list], None, None]:
+        """Each fragmented shard, in order, with the rows to write for it. With INDEXING_WORKERS > 1
+        they're worked out in other processes, a few shards ahead of the one being written."""
+        index_db = os.path.join(self.data_dir, "_index.db")
+        n_workers = min(INDEXING_WORKERS, len(fragmented_shards))
+        if n_workers <= 1:
+            for fragmented_shard in fragmented_shards:
+                yield fragmented_shard, _defragmented_shard_rows(index_db, fragmented_shard, MAX_ROW_BYTES)
+            return
+
+        # spawn, not fork: this process has open SQLite connections, which a forked child must not use
+        with ProcessPoolExecutor(n_workers, mp_context=multiprocessing.get_context("spawn")) as pool:
+            # a bounded number of shards in flight, so finished ones can't pile up in memory
+            # waiting for the writer
+            pending = []
+            next_shard = 0
+            while next_shard < len(fragmented_shards) or pending:
+                while next_shard < len(fragmented_shards) and len(pending) < 2 * n_workers:
+                    fragmented_shard = fragmented_shards[next_shard]
+                    pending.append((fragmented_shard, pool.submit(_defragmented_shard_rows, index_db, fragmented_shard, MAX_ROW_BYTES)))
+                    next_shard += 1
+                fragmented_shard, future = pending.pop(0)
+                yield fragmented_shard, future.result()
+
+    def _write_defragmented_shard(self, fragmented_shard: str, rows: list) -> None:
+        """Write a shard's defragmented rows and drop its fragmented shard, in one transaction."""
         shard = fragmented_shard.replace('fragmented_', '')
-        fragment_cursor = self._index.cursor()
-        shard_cursor = self._index.cursor()
-        max_row_bytes = MAX_ROW_BYTES
-        
-        from itertools import groupby
+        self._idx_cursor.executemany(f'''INSERT INTO {shard} (uuid, ngram, data, size) VALUES (?, ?, ?, ?) ON CONFLICT (uuid) DO UPDATE SET ngram = EXCLUDED.ngram, data = EXCLUDED.data, size = EXCLUDED.size''', rows)
+        self._idx_cursor.execute(f'''DROP TABLE IF EXISTS {fragmented_shard}''')
+        self._index.commit()
 
-        # get fragmented shard data and group by ngram
-        # in insertion order within an n-gram, so a document's newest version is merged last
-        fragment_cursor.execute(f'''SELECT ngram, data FROM {fragmented_shard} ORDER BY ngram, rowid''')
-        for ngram, rows in groupby(fragment_cursor, key=lambda row: row[0]):
-            fragment_rows = [("", ngram, data, len(data)) for _, data in rows]
-            
-            # get existing shard rows for this ngram
-            shard_cursor.execute(f'''SELECT * FROM {shard} WHERE ngram = ?''', (ngram,))
-            shard_rows = shard_cursor.fetchall()
+def _defragmented_shard_rows(index_db: str, fragmented_shard: str, max_row_bytes: int) -> list[tuple[str, str, bytes, int]]:
+    """The rows (uuid, ngram, data, size) to write to a shard to merge its fragmented shard into it:
+    rows that are new or replace a row with the same uuid. Only reads the index, so it can run in
+    another process while shards are being written."""
+    shard = fragmented_shard.replace('fragmented_', '')
+    conn = sqlite3.connect(f"file:{index_db}?mode=ro", uri=True)
+    fragment_cursor = conn.cursor()
+    shard_cursor = conn.cursor()
+    rows_to_write = []
 
-            # get the shard row to add to, if any
-            # shard table structure: uuid TEXT PRIMARY KEY, ngram TEXT, data BLOB, size INTEGER
-            active_shard_row = [shard_row for shard_row in shard_rows if shard_row[3] < max_row_bytes]
-            active_shard_row = active_shard_row[0] if active_shard_row else None
+    # get fragmented shard data and group by ngram
+    # in insertion order within an n-gram, so a document's newest version is merged last
+    fragment_cursor.execute(f'''SELECT ngram, data FROM {fragmented_shard} ORDER BY ngram, rowid''')
+    for ngram, rows in groupby(fragment_cursor, key=lambda row: row[0]):
+        fragment_rows = [("", ngram, data, len(data)) for _, data in rows]
 
-            # insert the active shard row so it gets combined with the fragments
-            if active_shard_row:
-                fragment_rows.insert(0, active_shard_row)
+        # get existing shard rows for this ngram
+        # shard table structure: uuid TEXT PRIMARY KEY, ngram TEXT, data BLOB, size INTEGER
+        shard_cursor.execute(f'''SELECT uuid, ngram, data, size FROM {shard} WHERE ngram = ?''', (ngram,))
+        shard_rows = shard_cursor.fetchall()
 
-            # combine fragments
-            gram_n = util.get_ngram_n(ngram)
-            existing_uuid = fragment_rows[0][0] # empty string if there is no existing shard data for this term
-            
-            defragmented_rows = []
-            defragmented_row_data = set() if gram_n == 1 else dict()
-            defragmented_row_size = 0
-            defragmented_row_uuid = str(uuid.uuid4()) if not existing_uuid else existing_uuid
-            incoming_pmids = set[int]()  # PMIDs in the fragments (not the active row)
-            for i, fragment_row in enumerate(fragment_rows):
-                encoded_fragment = fragment_row[2]
-                decoded_fragment = _msgpack_load(encoded_fragment)
-                if not (active_shard_row and i == 0):
-                    incoming_pmids.update(decoded_fragment)
-                defragmented_row_data.update(decoded_fragment)
-                defragmented_row_size += len(encoded_fragment)
+        # get the shard row to add to, if any
+        active_shard_row = [shard_row for shard_row in shard_rows if shard_row[3] < max_row_bytes]
+        active_shard_row = active_shard_row[0] if active_shard_row else None
 
-                if defragmented_row_size > max_row_bytes or i == len(fragment_rows) - 1:
-                    defragmented_row_data_bytes = _msgpack_dump(defragmented_row_data) 
+        # insert the active shard row so it gets combined with the fragments
+        if active_shard_row:
+            fragment_rows.insert(0, active_shard_row)
 
-                    # defragmented_row_size is technically wrong here (too high). but if we insert two rows with size <1_000_000
-                    # into the shard, that will mess everything up.
-                    defragmented_rows.append((defragmented_row_uuid, ngram, defragmented_row_data_bytes, defragmented_row_size))
+        # combine fragments
+        gram_n = util.get_ngram_n(ngram)
+        existing_uuid = fragment_rows[0][0] # empty string if there is no existing shard data for this term
 
-                if defragmented_row_size > max_row_bytes:
-                    # reset for next row
-                    defragmented_row_data = set() if gram_n == 1 else dict()
-                    defragmented_row_size = 0
-                    defragmented_row_uuid = str(uuid.uuid4())
+        defragmented_rows = []
+        defragmented_row_data = set() if gram_n == 1 else dict()
+        defragmented_row_size = 0
+        defragmented_row_uuid = str(uuid.uuid4()) if not existing_uuid else existing_uuid
+        incoming_pmids = set[int]()  # PMIDs in the fragments (not the active row)
+        for i, fragment_row in enumerate(fragment_rows):
+            encoded_fragment = fragment_row[2]
+            decoded_fragment = _msgpack_load(encoded_fragment)
+            if not (active_shard_row and i == 0):
+                incoming_pmids.update(decoded_fragment)
+            defragmented_row_data.update(decoded_fragment)
+            defragmented_row_size += len(encoded_fragment)
 
-            # insert into shard table
-            shard_cursor.executemany(f'''INSERT INTO {shard} (uuid, ngram, data, size) VALUES (?, ?, ?, ?) ON CONFLICT (uuid) DO UPDATE SET ngram = EXCLUDED.ngram, data = EXCLUDED.data, size = EXCLUDED.size''', defragmented_rows)
+            if defragmented_row_size > max_row_bytes or i == len(fragment_rows) - 1:
+                defragmented_row_data_bytes = _msgpack_dump(defragmented_row_data)
 
+                # defragmented_row_size is technically wrong here (too high). but if we insert two rows with size <1_000_000
+                # into the shard, that will mess everything up.
+                defragmented_rows.append((defragmented_row_uuid, ngram, defragmented_row_data_bytes, defragmented_row_size))
 
+            if defragmented_row_size > max_row_bytes:
+                # reset for next row
+                defragmented_row_data = set() if gram_n == 1 else dict()
+                defragmented_row_size = 0
+                defragmented_row_uuid = str(uuid.uuid4())
 
-            # --- data integrity check for ngrams with >1 defragmented row (rare) ---
-            shard_cursor.execute(f'''SELECT COUNT(*) FROM {shard} WHERE ngram = ?''', (ngram,))
-            row = shard_cursor.fetchone()
-            n_defragmented_rows = row[0] if row else 0
-            if n_defragmented_rows <= 1:
-                continue
+        # the n-gram's rows once these are written: uuid -> (data, size)
+        rows_after = {shard_row[0]: (shard_row[2], shard_row[3]) for shard_row in shard_rows}
+        to_write = {}
+        for defragmented_row in defragmented_rows:
+            rows_after[defragmented_row[0]] = (defragmented_row[2], defragmented_row[3])
+            to_write[defragmented_row[0]] = defragmented_row
 
+        # --- data integrity check for ngrams with >1 defragmented row (rare) ---
+        if len(rows_after) > 1:
             # each PMID should only be observed once.
             # the other rows were consistent before this merge, so a duplicate is an incoming PMID
             # that two rows hold: one row not written now (e.g. a revised document's n-gram that
@@ -1098,14 +1141,12 @@ class Index():
             # removed from every other row. (no document has to be read and indexed again, which
             # for revised documents was most of the time this step took.)
             written_order = {defragmented_row[0]: i for i, defragmented_row in enumerate(defragmented_rows)}
-            shard_cursor.execute(f'''SELECT uuid, data FROM {shard} WHERE ngram = ?''', (ngram,))
-            rows = shard_cursor.fetchall()
             duplicate_pmids = set[int]()
             seen_in_written = set[int]()
             pmid_to_keeper = dict[int, int]()  # PMID -> position in written_order of the row that keeps it
             decoded_rows = dict[str, set[int] | dict[int, list[int]]]()
             incoming_keys = _pmid_keys(incoming_pmids)  # once for all of the n-gram's rows
-            for row_uuid, data in rows:
+            for row_uuid, (data, _) in rows_after.items():
                 if not _row_may_contain(data, incoming_keys):
                     continue
                 decoded = _msgpack_load(data)
@@ -1123,10 +1164,6 @@ class Index():
                 else:
                     duplicate_pmids.update(in_row)
 
-            if not duplicate_pmids:
-                # data integrity for this n-gram is OK, no duplicate PMIDs found
-                continue
-
             # delete each duplicate PMID from every row but the one that keeps it
             for row_uuid, decoded in decoded_rows.items():
                 order = written_order.get(row_uuid)
@@ -1138,18 +1175,13 @@ class Index():
                         decoded.remove(pmid)
                     else:
                         del decoded[pmid]
-                shard_cursor.execute(f'''UPDATE {shard} SET data = ? WHERE uuid = ?''', (_msgpack_dump(decoded), row_uuid))
+                # a row's size isn't changed by deleting from it (as when rows are rewritten in step 3)
+                to_write[row_uuid] = (row_uuid, ngram, _msgpack_dump(decoded), rows_after[row_uuid][1])
 
-        # commit the changes to the shard
-        self._index.commit()
+        rows_to_write.extend(to_write.values())
 
-        # drop the fragmented shard table
-        self._index.execute(f'''DROP TABLE IF EXISTS {fragmented_shard}''')
-        self._index.commit()
-
-        # close cursors
-        fragment_cursor.close()
-        shard_cursor.close()
+    conn.close()
+    return rows_to_write
 
 def _ngram_to_shard_name(ngram: str, get_fragmented_name: bool = False) -> str:
     # sqlite has a max num tables of 2000, so if we want 2 tables per shard,
