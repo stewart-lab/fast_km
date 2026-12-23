@@ -12,9 +12,12 @@ from src.documents.document import Document
 import src.indexing.indexing_util as util
 import src.global_vars as gvars
 
-# revised documents whose old n-grams are deleted together (see index_documents, step 2).
+# revised documents whose old n-grams are deleted together (see index_documents, step 3).
 # a weekly update has ~20k; the cap only bounds memory for a much larger re-ingest.
 VERSION_CONFLICT_BATCH_SIZE = 50_000
+
+# a shard row that is full; new data for its n-gram goes into another row
+MAX_ROW_BYTES = 1_000_000
 
 MIN_CENSOR_YEAR = gvars.MIN_CENSOR_YEAR
 MAX_CENSOR_YEAR = gvars.MAX_CENSOR_YEAR
@@ -421,9 +424,13 @@ class Index():
                 for ngram in self._ngrams_deleted_in_new_version(pmid, indexed_versions[pmid]):
                     deleted_ngram_pmids.setdefault(ngram, set()).add(pmid)
 
-            # delete the PMIDs from each n-gram's data, one n-gram at a time
-            for ngram in sorted(deleted_ngram_pmids, key=_ngram_to_shard_name):
+            # delete the PMIDs from each n-gram's data, one n-gram at a time. a weekly update is
+            # one batch that takes a while, so report progress within it too
+            for i, ngram in enumerate(sorted(deleted_ngram_pmids, key=_ngram_to_shard_name)):
                 self._delete_pmids_from_ngram(ngram, deleted_ngram_pmids[ngram])
+                if i % 5_000 == 4_999:
+                    done = batch_start + len(batch) * (i + 1) / len(deleted_ngram_pmids)
+                    yield done / len(conflict_pmids) * 0.25 + 0.5
 
             # update document_versions table so there's no 'is_indexed' mismatch anymore
             for pmid in batch:
@@ -1010,7 +1017,7 @@ class Index():
         shard = fragmented_shard.replace('fragmented_', '')
         fragment_cursor = self._index.cursor()
         shard_cursor = self._index.cursor()
-        max_row_bytes = 1_000_000
+        max_row_bytes = MAX_ROW_BYTES
         
         from itertools import groupby
 
