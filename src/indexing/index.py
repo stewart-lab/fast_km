@@ -432,13 +432,18 @@ class Index():
                 for ngram in self._ngrams_deleted_in_new_version(pmid, indexed_versions[pmid]):
                     deleted_ngram_pmids.setdefault(ngram, set()).add(pmid)
 
-            # delete the PMIDs from each n-gram's data, one n-gram at a time. a weekly update is
-            # one batch that takes a while, so report progress within it too
-            for i, ngram in enumerate(sorted(deleted_ngram_pmids, key=_ngram_to_shard_name)):
-                self._delete_pmids_from_ngram(ngram, deleted_ngram_pmids[ngram])
-                if i % 5_000 == 4_999:
-                    done = batch_start + len(batch) * (i + 1) / len(deleted_ngram_pmids)
-                    yield done / len(conflict_pmids) * 0.25 + 0.5
+            # delete the PMIDs from each n-gram's data, a shard at a time (each shard's new rows
+            # are worked out in worker processes; see INDEXING_WORKERS). a weekly update is one
+            # batch that takes a while, so report progress within it too
+            by_shard = dict[str, dict[str, set[int]]]()
+            for ngram, pmids in deleted_ngram_pmids.items():
+                by_shard.setdefault(_ngram_to_shard_name(ngram), {})[ngram] = pmids
+            n_done = 0
+            for shard, rows in self._rows_without_pmids(by_shard):
+                self._idx_cursor.executemany(f'''UPDATE {shard} SET data = ? WHERE uuid = ?''', rows)
+                n_done += len(by_shard[shard])
+                done = batch_start + len(batch) * n_done / len(deleted_ngram_pmids)
+                yield done / len(conflict_pmids) * 0.25 + 0.5
 
             # update document_versions table so there's no 'is_indexed' mismatch anymore
             for pmid in batch:
@@ -1001,12 +1006,63 @@ class Index():
 
         return set(ngrams_indexed) - set(ngrams_canonical)
 
-    def _delete_pmids_from_ngram(self, ngram: str, pmids: set[int]) -> None:
-        """Delete PMIDs from an n-gram's data in the (defragmented) shard."""
-        shard = _ngram_to_shard_name(ngram)
-        self._idx_cursor.execute(f'''SELECT uuid, data FROM {shard} WHERE ngram = ?''', (ngram,))
+    def _rows_without_pmids(self, by_shard: dict[str, dict[str, set[int]]]) -> Generator[tuple[str, list], None, None]:
+        """Each shard in by_shard (shard -> n-gram -> PMIDs), with its rows that hold any of the
+        PMIDs rewritten without them: (data, uuid). Worked out in INDEXING_WORKERS processes, from
+        what's committed; the shards aren't written until all of them have been read."""
+        index_db = os.path.join(self.data_dir, "_index.db")
+        yield from self._map_shards(_rows_without_pmids, [(index_db, shard, by_shard[shard]) for shard in sorted(by_shard)])
+
+    def _defragment_shard(self, fragmented_shard: str) -> None:
+        """Merge a fragmented shard into its shard and drop it."""
+        rows = _defragmented_shard_rows(os.path.join(self.data_dir, "_index.db"), fragmented_shard, MAX_ROW_BYTES)
+        self._write_defragmented_shard(fragmented_shard, rows)
+
+    def _defragmented_shards(self, fragmented_shards: list[str]) -> Generator[tuple[str, list], None, None]:
+        """Each fragmented shard, in order, with the rows to write for it."""
+        index_db = os.path.join(self.data_dir, "_index.db")
+        yield from self._map_shards(_defragmented_shard_rows, [(index_db, fragmented_shard, MAX_ROW_BYTES) for fragmented_shard in fragmented_shards])
+
+    def _map_shards(self, function, args_per_shard: list[tuple]) -> Generator[tuple[str, list], None, None]:
+        """(shard argument, function(*args)) for each args in order; args[1] names the shard. With
+        INDEXING_WORKERS > 1 the calls run in other processes, a few shards ahead of the one the
+        caller is writing."""
+        n_workers = min(INDEXING_WORKERS, len(args_per_shard))
+        if n_workers <= 1:
+            for args in args_per_shard:
+                yield args[1], function(*args)
+            return
+
+        # spawn, not fork: this process has open SQLite connections, which a forked child must not use
+        with ProcessPoolExecutor(n_workers, mp_context=multiprocessing.get_context("spawn")) as pool:
+            # a bounded number of shards in flight, so finished ones can't pile up in memory
+            # waiting for the writer
+            pending = []
+            next_shard = 0
+            while next_shard < len(args_per_shard) or pending:
+                while next_shard < len(args_per_shard) and len(pending) < 2 * n_workers:
+                    args = args_per_shard[next_shard]
+                    pending.append((args[1], pool.submit(function, *args)))
+                    next_shard += 1
+                shard, future = pending.pop(0)
+                yield shard, future.result()
+
+    def _write_defragmented_shard(self, fragmented_shard: str, rows: list) -> None:
+        """Write a shard's defragmented rows and drop its fragmented shard, in one transaction."""
+        shard = fragmented_shard.replace('fragmented_', '')
+        self._idx_cursor.executemany(f'''INSERT INTO {shard} (uuid, ngram, data, size) VALUES (?, ?, ?, ?) ON CONFLICT (uuid) DO UPDATE SET ngram = EXCLUDED.ngram, data = EXCLUDED.data, size = EXCLUDED.size''', rows)
+        self._idx_cursor.execute(f'''DROP TABLE IF EXISTS {fragmented_shard}''')
+        self._index.commit()
+
+def _rows_without_pmids(index_db: str, shard: str, ngram_pmids: dict[str, set[int]]) -> list[tuple[bytes, str]]:
+    """(data, uuid) for each of the shard's rows of these n-grams that holds any of the n-gram's
+    PMIDs, with those PMIDs deleted. Only reads the index, so it can run in another process."""
+    conn = sqlite3.connect(f"file:{index_db}?mode=ro", uri=True)
+    rows_to_write = []
+    for ngram in sorted(ngram_pmids):
+        pmids = ngram_pmids[ngram]
         keys = _pmid_keys(pmids)
-        for row_uuid, data in self._idx_cursor.fetchall():
+        for row_uuid, data in conn.execute(f'''SELECT uuid, data FROM {shard} WHERE ngram = ?''', (ngram,)):
             # most rows of a common n-gram hold none of the PMIDs; checking the bytes is far
             # cheaper than decoding the row
             if not _row_may_contain(data, keys):
@@ -1020,43 +1076,9 @@ class Index():
                     decoded.remove(pmid)
                 else:
                     del decoded[pmid]
-            self._idx_cursor.execute(f'''UPDATE {shard} SET data = ? WHERE uuid = ?''', (_msgpack_dump(decoded), row_uuid))
-
-    def _defragment_shard(self, fragmented_shard: str) -> None:
-        """Merge a fragmented shard into its shard and drop it."""
-        rows = _defragmented_shard_rows(os.path.join(self.data_dir, "_index.db"), fragmented_shard, MAX_ROW_BYTES)
-        self._write_defragmented_shard(fragmented_shard, rows)
-
-    def _defragmented_shards(self, fragmented_shards: list[str]) -> Generator[tuple[str, list], None, None]:
-        """Each fragmented shard, in order, with the rows to write for it. With INDEXING_WORKERS > 1
-        they're worked out in other processes, a few shards ahead of the one being written."""
-        index_db = os.path.join(self.data_dir, "_index.db")
-        n_workers = min(INDEXING_WORKERS, len(fragmented_shards))
-        if n_workers <= 1:
-            for fragmented_shard in fragmented_shards:
-                yield fragmented_shard, _defragmented_shard_rows(index_db, fragmented_shard, MAX_ROW_BYTES)
-            return
-
-        # spawn, not fork: this process has open SQLite connections, which a forked child must not use
-        with ProcessPoolExecutor(n_workers, mp_context=multiprocessing.get_context("spawn")) as pool:
-            # a bounded number of shards in flight, so finished ones can't pile up in memory
-            # waiting for the writer
-            pending = []
-            next_shard = 0
-            while next_shard < len(fragmented_shards) or pending:
-                while next_shard < len(fragmented_shards) and len(pending) < 2 * n_workers:
-                    fragmented_shard = fragmented_shards[next_shard]
-                    pending.append((fragmented_shard, pool.submit(_defragmented_shard_rows, index_db, fragmented_shard, MAX_ROW_BYTES)))
-                    next_shard += 1
-                fragmented_shard, future = pending.pop(0)
-                yield fragmented_shard, future.result()
-
-    def _write_defragmented_shard(self, fragmented_shard: str, rows: list) -> None:
-        """Write a shard's defragmented rows and drop its fragmented shard, in one transaction."""
-        shard = fragmented_shard.replace('fragmented_', '')
-        self._idx_cursor.executemany(f'''INSERT INTO {shard} (uuid, ngram, data, size) VALUES (?, ?, ?, ?) ON CONFLICT (uuid) DO UPDATE SET ngram = EXCLUDED.ngram, data = EXCLUDED.data, size = EXCLUDED.size''', rows)
-        self._idx_cursor.execute(f'''DROP TABLE IF EXISTS {fragmented_shard}''')
-        self._index.commit()
+            rows_to_write.append((_msgpack_dump(decoded), row_uuid))
+    conn.close()
+    return rows_to_write
 
 def _defragmented_shard_rows(index_db: str, fragmented_shard: str, max_row_bytes: int) -> list[tuple[str, str, bytes, int]]:
     """The rows (uuid, ngram, data, size) to write to a shard to merge its fragmented shard into it:

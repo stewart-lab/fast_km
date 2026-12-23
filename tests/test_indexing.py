@@ -541,9 +541,10 @@ def test_revised_after_crashes_with_multi_row_ngrams(temp_dir: str, monkeypatch,
     fresh.close()
     _delete_temp_dir(temp_dir)
 
-def test_parallel_defragmenting_matches_serial(temp_dir: str, monkeypatch):
-    """Defragmenting with worker processes writes exactly the rows defragmenting in one process does
-    (apart from the random UUIDs of new rows), including revised documents and multi-row n-grams."""
+def test_parallel_indexing_matches_serial(temp_dir: str, monkeypatch):
+    """Indexing with worker processes (defragmenting, and deleting revised documents' old n-grams)
+    writes exactly the rows indexing in one process does (apart from the random UUIDs of new rows),
+    including revised documents and multi-row n-grams."""
     import random
     import src.indexing.index as index_mod
     _delete_temp_dir(temp_dir)
