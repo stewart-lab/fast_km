@@ -94,28 +94,41 @@ def get_ngram_n(ngram: str) -> int:
     return ngram.count(' ') + 1
 
 def index_document(doc: Document, index: dict) -> None:
-    # get unigrams and bigrams
-    n = 2
-    
-    # tokenize the title
+    """Add a document's unigrams (as a set of PMIDs) and bi-grams (PMID -> positions) to index.
+    A title token's position is its index; an abstract token's is its index plus the position
+    of the title's last token plus 2 (2 if there's no title), so a phrase never spans the two."""
     tokens = _tokenize_text(doc.title, keep_logical_operators=False)
-    for i, token in enumerate(tokens):
-        for k in range(i + 1, min(len(tokens) + 1, i + n + 1)):
-            ngram = str.join(' ', tokens[i:k])
-            loc = i
-            _place_ngram(ngram, loc, doc.pmid, index)
-
-    # initialize 'i' for abstracts without a title
-    if not tokens:
-        i = 0
-
-    # tokenize the abstract text
+    _index_tokens(tokens, 0, doc.pmid, index)
+    last_title_position = len(tokens) - 1 if tokens else 0
     tokens = _tokenize_text(doc.abstract, keep_logical_operators=False)
+    _index_tokens(tokens, last_title_position + 2, doc.pmid, index)
+
+def _index_tokens(tokens: list[str], offset: int, pmid: int, index: dict) -> None:
+    # each token, then the bi-gram it starts, in order: the same order (and so the same index)
+    # as placing every n-gram one at a time, without a call and a slice per n-gram. this runs
+    # for every document indexed, so it's most of indexing's time after tokenizing.
+    get = index.get
+    last = len(tokens) - 1
     for j, token in enumerate(tokens):
-        for k in range(j + 1, min(len(tokens) + 1, j + n + 1)):
-            ngram = str.join(' ', tokens[j:k])
-            loc = i + j + 2
-            _place_ngram(ngram, loc, doc.pmid, index)
+        # for unigrams we presumably do not need their position information
+        # so we store those as a set of PMIDs instead of a dict of PMIDs to positions
+        pmids = get(token)
+        if pmids is None:
+            index[token] = {pmid}
+        else:
+            pmids.add(pmid)
+
+        if j < last:
+            bi_gram = token + ' ' + tokens[j + 1]
+            pmid_to_positions = get(bi_gram)
+            if pmid_to_positions is None:
+                index[bi_gram] = {pmid: [offset + j]}
+            else:
+                positions = pmid_to_positions.get(pmid)
+                if positions is None:
+                    pmid_to_positions[pmid] = [offset + j]
+                else:
+                    positions.append(offset + j)
 
 def _tokenize_text(text: str, keep_logical_operators: bool) -> list[str]:
     """Split text into a list of words (tokens)."""
@@ -128,19 +141,3 @@ def _tokenize_text(text: str, keep_logical_operators: bool) -> list[str]:
         tokens = word_tokenizer_lop.tokenize(text)
 
     return tokens
-
-def _place_ngram(ngram: str, pos: int, pmid: int, index: dict) -> None:
-    # for unigrams we presumably do not need their position information
-    # so we store those as a set of PMIDs instead of a dict of PMIDs to positions
-    is_unigram = ' ' not in ngram
-    if is_unigram:
-        pmids = index.get(ngram, set())
-        pmids.add(pmid)
-        index[ngram] = pmids
-        return
-
-    pmid_to_position = index.get(ngram, dict())
-    if pmid not in pmid_to_position:
-        pmid_to_position[pmid] = []
-    pmid_to_position[pmid].append(pos)
-    index[ngram] = pmid_to_position
