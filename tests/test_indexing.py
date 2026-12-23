@@ -111,6 +111,25 @@ def test_index_abstract():
     assert len(index_update["brown fox"][12345]) == 1  # "brown fox" appears once
     assert index_update["brown fox"][12345][0] == 2  # position of "brown fox" in title
 
+def test_gc_paused_restores_the_collector():
+    import gc
+    from src.indexing.index import _gc_paused
+    assert gc.isenabled()
+    with _gc_paused():
+        assert not gc.isenabled()
+    assert gc.isenabled()
+    with pytest.raises(ValueError):
+        with _gc_paused():
+            raise ValueError()
+    assert gc.isenabled()
+    gc.disable()
+    try:
+        with _gc_paused():
+            pass
+        assert not gc.isenabled()  # left as the caller had it
+    finally:
+        gc.enable()
+
 def test_indexing(temp_dir: str):
     # clean up any existing temp data
     _delete_temp_dir(temp_dir)
