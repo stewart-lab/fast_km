@@ -12,6 +12,13 @@ from src.documents.document import Document
 import src.indexing.indexing_util as util
 import src.global_vars as gvars
 
+# revised documents whose old n-grams are deleted together (see index_documents, step 3).
+# a weekly update has ~20k; the cap only bounds memory for a much larger re-ingest.
+VERSION_CONFLICT_BATCH_SIZE = 50_000
+
+# a shard row that is full; new data for its n-gram goes into another row
+MAX_ROW_BYTES = 1_000_000
+
 MIN_CENSOR_YEAR = gvars.MIN_CENSOR_YEAR
 MAX_CENSOR_YEAR = gvars.MAX_CENSOR_YEAR
 
@@ -64,6 +71,7 @@ Updates:
   - The abstracts are read and indexed in the same way as the initial build.
     The data is inserted into the fragmented shards.
   - Defragmentation merges the new data with existing shard data.
+  - Then the n-grams that revised documents no longer have are deleted from the shards.
 
 Query Process:
   - Hash search term to determine its shard (1-950)
@@ -328,14 +336,43 @@ class Index():
         progress = 0.25
         yield progress
 
+        ## --- defragment the shards ---
+        # this runs before version conflicts are resolved, so that every version of a document
+        # that was ever indexed, including one a crashed run left in the fragmented shards, is
+        # in the defragmented shards when its old n-grams are deleted (#113)
+        fragmented_shards = self._get_tables("fragmented_%")
+        fragmented_shards.sort()
+
+        if fragmented_shards:
+            print("Defragmenting shards...")
+        else:
+            print("No shards to defragment.")
+
+        n_defragmented = 0
+        for fragmented_shard in fragmented_shards:
+            self._defragment_shard(fragmented_shard)
+
+            # calculate progress for step 2
+            n_defragmented += 1
+            progress = (n_defragmented / len(fragmented_shards)) * 0.25 + 0.25
+            yield progress
+
+
+        # step 2 of 4 complete
+        progress = 0.5
+        yield progress
         ## --- manage document version conflicts ---
         print("Checking for version conflicts...")
         # get the indexed version UUIDs of all docs that have >1 version
         version_cursor = self._corpus.cursor()
         version_cursor.execute('''SELECT pmid, uuid FROM document_versions WHERE is_indexed = 1''')
         
+        # a document can have more than one version marked indexed: a run that stops after step 1
+        # marks the new version indexed in the documents table, and if the document is revised
+        # again before the rerun, that version is copied into document_versions as indexed while
+        # the version before it is still marked indexed too (#113). all of them are resolved.
         pmids_to_reindex = dict[int, list[str]]() # pmid -> list of n-grams that need to be re-indexed for this doc
-        indexed_versions = dict[int, str]() # pmid -> uuid, for the version that is currently indexed in the defragmented shard
+        indexed_versions = dict[int, list[str]]() # pmid -> uuids of the versions whose n-grams are in the index
         canonical_versions = dict[int, str]() # pmid -> uuid, for the version that is in the document corpus (the 'canonical' version)
 
         while True:
@@ -355,7 +392,7 @@ class Index():
             # determine if there's a version conflict
             if indexed_version_uuid != canonical_version_uuid:
                 pmids_to_reindex[pmid] = []
-                indexed_versions[pmid] = indexed_version_uuid
+                indexed_versions.setdefault(pmid, []).append(indexed_version_uuid)
                 canonical_versions[pmid] = canonical_version_uuid
         
         version_cursor.close()
@@ -371,107 +408,51 @@ class Index():
         # this is not the clearest situation, I'd like to make it more explicit at some point.
 
 
-        count_done = 0
-        ngrams_indexed = dict[str, dict[int, list[int]]]()    # saves memory
-        ngrams_canonical = dict[str, dict[int, list[int]]]()  # saves memory
+        # the old versions' n-grams are deleted in batches of documents. within a batch, each
+        # n-gram is loaded once, however many documents dropped it, and only rows that hold one
+        # of its PMIDs are decoded and rewritten: a common n-gram ('of the') is hundreds of MB,
+        # and decoding it once per document was most of the time indexing took.
+        conflict_pmids = list(pmids_to_reindex.keys())
+        batch_size = VERSION_CONFLICT_BATCH_SIZE
         cursor = self._corpus.cursor()
-        for pmid in pmids_to_reindex.keys():
-            ngrams_indexed.clear()
-            ngrams_canonical.clear()
+        for batch_start in range(0, len(conflict_pmids), batch_size):
+            batch = conflict_pmids[batch_start:batch_start + batch_size]
 
-            # retrieve the indexed version (by uuid, primary key)
-            indexed_uuid = indexed_versions[pmid]
-            self._corpus_cursor.execute(f'''SELECT pmid, uuid, title, abstract FROM document_versions WHERE uuid = ?''', (indexed_uuid,))
-            indexed_version = self._corpus_cursor.fetchone()
-            indexed_doc = Document(pmid=pmid, pub_year=0, title=indexed_version[2], abstract=indexed_version[3], origin='')
-            util.index_document(indexed_doc, ngrams_indexed)
+            # n-gram -> PMIDs whose old version has it and whose new version doesn't
+            deleted_ngram_pmids = dict[str, set[int]]()
+            for pmid in batch:
+                for ngram in self._ngrams_deleted_in_new_version(pmid, indexed_versions[pmid]):
+                    deleted_ngram_pmids.setdefault(ngram, set()).add(pmid)
 
-            # retrieve the canonical version (by pmid, primary key)
-            doc_table = _pmid_to_table_name(pmid)
-            self._corpus_cursor.execute(f'''SELECT pmid, uuid, title, abstract FROM {doc_table} WHERE pmid = ?''', (pmid,))
-            canonical_version = self._corpus_cursor.fetchone()
-            canonical_doc = Document(pmid=pmid, pub_year=0, title=canonical_version[2], abstract=canonical_version[3], origin='')
-            util.index_document(canonical_doc, ngrams_canonical)
-
-            # determine if any n-grams have been deleted in the canonical version
-            deleted_ngrams = set[str]()
-            for ngram in ngrams_indexed:
-                if ngram not in ngrams_canonical:
-                    deleted_ngrams.add(ngram)
-
-            for ngram in deleted_ngrams:
-                # delete the data from the index for this n-gram
-                shard = _ngram_to_shard_name(ngram)
-                self._idx_cursor.execute(f'''SELECT * FROM {shard} WHERE ngram = ?''', (ngram,))
-                rows = self._idx_cursor.fetchall()
-
-                for row in rows:
-                    uuid = row[0]
-                    ngram = row[1]
-                    data = row[2]
-                    size = row[3]
-                    is_updated_row = False
-
-                    decoded = _msgpack_load(data)
-
-                    if pmid in decoded:
-                        if isinstance(decoded, set):
-                            decoded.remove(pmid)
-                        else:
-                            del decoded[pmid]
-                        is_updated_row = True
-
-                    if not is_updated_row:
-                        continue
-
-                    encoded = _msgpack_dump(decoded)
-                    self._idx_cursor.execute(f'''UPDATE {shard} SET data = ? WHERE uuid = ?''', (encoded, uuid))
+            # delete the PMIDs from each n-gram's data, one n-gram at a time. a weekly update is
+            # one batch that takes a while, so report progress within it too
+            for i, ngram in enumerate(sorted(deleted_ngram_pmids, key=_ngram_to_shard_name)):
+                self._delete_pmids_from_ngram(ngram, deleted_ngram_pmids[ngram])
+                if i % 5_000 == 4_999:
+                    done = batch_start + len(batch) * (i + 1) / len(deleted_ngram_pmids)
+                    yield done / len(conflict_pmids) * 0.25 + 0.5
 
             # update document_versions table so there's no 'is_indexed' mismatch anymore
-            previous_version_uuid = indexed_versions[pmid]
-            canonical_version_uuid = canonical_versions[pmid]
-            cursor.execute(f'''UPDATE document_versions SET is_indexed = 0 WHERE uuid = ?''', (previous_version_uuid,))
-            cursor.execute(f'''UPDATE document_versions SET is_indexed = 1 WHERE uuid = ?''', (canonical_version_uuid,))
+            for pmid in batch:
+                for indexed_uuid in indexed_versions[pmid]:
+                    cursor.execute(f'''UPDATE document_versions SET is_indexed = 0 WHERE uuid = ?''', (indexed_uuid,))
+                cursor.execute(f'''UPDATE document_versions SET is_indexed = 1 WHERE uuid = ?''', (canonical_versions[pmid],))
 
-            # calculate progress for step 2
-            count_done += 1
-            progress = count_done / len(pmids_to_reindex) * 0.25 + 0.25 
-            yield progress
-
-            if count_done % 1000 == 0:
-                self._corpus.commit()
-                self._index.commit()
-
-        self._corpus.commit()
-        self._index.commit()
-        cursor.close()
-
-        # step 2 of 4 complete
-        progress = 0.5
-        yield progress
-
-        ## --- defragment the shards ---
-        fragmented_shards = self._get_tables("fragmented_%")
-        fragmented_shards.sort()
-
-        if fragmented_shards:
-            print("Defragmenting shards...")
-        else:
-            print("No shards to defragment.")
-
-        n_defragmented = 0
-        for fragmented_shard in fragmented_shards:
-            self._defragment_shard(fragmented_shard)
+            # deleting a PMID that's already gone does nothing, so if indexing stops before this
+            # commit, the next run redoes the batch and gets the same result
+            self._index.commit()
+            self._corpus.commit()
 
             # calculate progress for step 3
-            n_defragmented += 1
-            progress = (n_defragmented / len(fragmented_shards)) * 0.25 + 0.5
+            progress = (batch_start + len(batch)) / len(conflict_pmids) * 0.25 + 0.5
             yield progress
 
+        cursor.close()
 
         # step 3 of 4 complete
         progress = 0.75
         yield progress
+
 
 
         ## --- update disk cache ---
@@ -997,16 +978,52 @@ class Index():
 
         return data
 
+    def _ngrams_deleted_in_new_version(self, pmid: int, indexed_uuids: list[str]) -> set[str]:
+        """N-grams of the indexed (old) versions of a document that its canonical (new) version doesn't have."""
+        ngrams_indexed = dict[str, dict[int, list[int]]]()
+        for indexed_uuid in indexed_uuids:
+            self._corpus_cursor.execute(f'''SELECT title, abstract FROM document_versions WHERE uuid = ?''', (indexed_uuid,))
+            title, abstract = self._corpus_cursor.fetchone()
+            util.index_document(Document(pmid=pmid, pub_year=0, title=title, abstract=abstract, origin=''), ngrams_indexed)
+
+        self._corpus_cursor.execute(f'''SELECT title, abstract FROM {_pmid_to_table_name(pmid)} WHERE pmid = ?''', (pmid,))
+        title, abstract = self._corpus_cursor.fetchone()
+        ngrams_canonical = dict[str, dict[int, list[int]]]()
+        util.index_document(Document(pmid=pmid, pub_year=0, title=title, abstract=abstract, origin=''), ngrams_canonical)
+
+        return set(ngrams_indexed) - set(ngrams_canonical)
+
+    def _delete_pmids_from_ngram(self, ngram: str, pmids: set[int]) -> None:
+        """Delete PMIDs from an n-gram's data in the (defragmented) shard."""
+        shard = _ngram_to_shard_name(ngram)
+        self._idx_cursor.execute(f'''SELECT uuid, data FROM {shard} WHERE ngram = ?''', (ngram,))
+        for row_uuid, data in self._idx_cursor.fetchall():
+            # most rows of a common n-gram hold none of the PMIDs; checking the bytes is far
+            # cheaper than decoding the row
+            if not _row_may_contain(data, pmids):
+                continue
+            decoded = _msgpack_load(data)
+            in_row = pmids.intersection(decoded)
+            if not in_row:
+                continue
+            for pmid in in_row:
+                if isinstance(decoded, set):
+                    decoded.remove(pmid)
+                else:
+                    del decoded[pmid]
+            self._idx_cursor.execute(f'''UPDATE {shard} SET data = ? WHERE uuid = ?''', (_msgpack_dump(decoded), row_uuid))
+
     def _defragment_shard(self, fragmented_shard: str) -> None:
         shard = fragmented_shard.replace('fragmented_', '')
         fragment_cursor = self._index.cursor()
         shard_cursor = self._index.cursor()
-        max_row_bytes = 1_000_000
+        max_row_bytes = MAX_ROW_BYTES
         
         from itertools import groupby
 
         # get fragmented shard data and group by ngram
-        fragment_cursor.execute(f'''SELECT ngram, data FROM {fragmented_shard} ORDER BY ngram''')
+        # in insertion order within an n-gram, so a document's newest version is merged last
+        fragment_cursor.execute(f'''SELECT ngram, data FROM {fragmented_shard} ORDER BY ngram, rowid''')
         for ngram, rows in groupby(fragment_cursor, key=lambda row: row[0]):
             fragment_rows = [("", ngram, data, len(data)) for _, data in rows]
             
@@ -1204,6 +1221,18 @@ def _evaluate_composite_term(composite_term: str, pmids: dict[str, set[int]]) ->
         print(f"Error evaluating composite term '{composite_term}': {e}")
         return set()
     
+def _row_may_contain(data: bytes, pmids: set[int]) -> bool:
+    """False only if none of the PMIDs is a key in this msgpack-encoded row. msgpack writes an
+    integer key 0x10000 <= pmid < 2**32 as 0xce followed by its 4 big-endian bytes, so if the row
+    has one of the PMIDs, its bytes contain that sequence. Other bytes can match by chance, which
+    only means the row is decoded."""
+    if min(pmids) < 0x10000 or max(pmids) >= 2**32:
+        return True  # encoded differently: decode the row to find out
+    row = np.frombuffer(data, dtype=np.uint8)
+    at = np.flatnonzero(row[:-4] == 0xce) + 1
+    candidates = (row[at].astype(np.uint32) << 24) | (row[at + 1].astype(np.uint32) << 16) | (row[at + 2].astype(np.uint32) << 8) | row[at + 3]
+    return bool(np.isin(candidates, np.fromiter(pmids, dtype=np.uint32, count=len(pmids))).any())
+
 def _msgpack_load(data: bytes) -> set[int] | dict[int, list[int]]:
     decoded = msgpack.loads(data, strict_map_key=False)
     if isinstance(decoded, list):
