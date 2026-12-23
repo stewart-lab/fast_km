@@ -541,9 +541,10 @@ def test_revised_after_crashes_with_multi_row_ngrams(temp_dir: str, monkeypatch,
     fresh.close()
     _delete_temp_dir(temp_dir)
 
-def test_parallel_defragmenting_matches_serial(temp_dir: str, monkeypatch):
-    """Defragmenting with worker processes writes exactly the rows defragmenting in one process does
-    (apart from the random UUIDs of new rows), including revised documents and multi-row n-grams."""
+def test_parallel_indexing_matches_serial(temp_dir: str, monkeypatch):
+    """Indexing with worker processes (defragmenting, and deleting revised documents' old n-grams)
+    writes exactly the rows indexing in one process does (apart from the random UUIDs of new rows),
+    including revised documents and multi-row n-grams."""
     import random
     import src.indexing.index as index_mod
     _delete_temp_dir(temp_dir)
@@ -575,6 +576,30 @@ def test_parallel_defragmenting_matches_serial(temp_dir: str, monkeypatch):
     parallel_rows, parallel_data = build(3)
     assert parallel_data == serial_data
     assert parallel_rows == serial_rows
+    _delete_temp_dir(temp_dir)
+
+@pytest.mark.parametrize("workers", [1, 3])
+def test_step_3_reports_done_only_once_committed(temp_dir: str, monkeypatch, workers: int):
+    """A caller that stops once progress reaches the end of step 3 (0.75) gets step 3's deletions:
+    progress within a batch stays below where the batch's commit takes it."""
+    import src.indexing.index as index_mod
+    _delete_temp_dir(temp_dir)
+    monkeypatch.setattr(index_mod, "INDEXING_WORKERS", workers)
+    def doc(pmid, abstract):
+        return Document(pmid=pmid, pub_year=2000, title="t", abstract=abstract, origin="x")
+    idx = Index(os.path.join(temp_dir, "progress"))
+    idx.add_or_update_documents([doc(p, f"alpha beta word{p} gamma") for p in range(1, 41)])
+    for _ in idx.index_documents():
+        pass
+    idx.add_or_update_documents([doc(p, "delta epsilon") for p in range(1, 41)])
+    for progress in idx.index_documents():
+        if progress >= 0.75:
+            break
+    idx.close()
+    idx = Index(os.path.join(temp_dir, "progress"))
+    assert idx._get_ngram_data("alpha") == set()
+    assert idx._get_ngram_data("delta") == set(range(1, 41))
+    idx.close()
     _delete_temp_dir(temp_dir)
 
 def _delete_temp_dir(temp_dir: str):
