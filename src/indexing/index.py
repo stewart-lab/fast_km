@@ -1048,9 +1048,12 @@ class Index():
             defragmented_row_data = set() if gram_n == 1 else dict()
             defragmented_row_size = 0
             defragmented_row_uuid = str(uuid.uuid4()) if not existing_uuid else existing_uuid
+            incoming_pmids = set[int]()  # PMIDs in the fragments (not the active row)
             for i, fragment_row in enumerate(fragment_rows):
                 encoded_fragment = fragment_row[2]
                 decoded_fragment = _msgpack_load(encoded_fragment)
+                if not (active_shard_row and i == 0):
+                    incoming_pmids.update(decoded_fragment)
                 defragmented_row_data.update(decoded_fragment)
                 defragmented_row_size += len(encoded_fragment)
 
@@ -1081,19 +1084,28 @@ class Index():
 
             # each PMID should only be observed once.
             # if it is observed >1 time, we need to figure out which version is correct.
-            pmid_counts = dict[int, int]()
+            # the other rows were consistent before this merge, so a duplicate is an incoming PMID
+            # that two rows hold: one row not written now (e.g. a revised document's n-gram that
+            # its old version had too), or two of the rows just written (a merge split over
+            # several rows can put a revised document's old version, from the active row, in one,
+            # and its new version, from a later fragment, in another). only rows whose bytes can
+            # hold an incoming PMID are decoded: a common n-gram has many rows, and decoding all
+            # of them for every merge was much of the time this step took.
+            written_uuids = {defragmented_row[0] for defragmented_row in defragmented_rows}
             shard_cursor.execute(f'''SELECT * FROM {shard} WHERE ngram = ?''', (ngram,))
             rows = shard_cursor.fetchall()
+            duplicate_pmids = set[int]()
+            seen_in_written = set[int]()
             for row in rows:
-                data = row[2]
-                decoded = _msgpack_load(data)
+                if not incoming_pmids or not _row_may_contain(row[2], incoming_pmids):
+                    continue
+                in_row = incoming_pmids.intersection(_msgpack_load(row[2]))
+                if row[0] in written_uuids:
+                    duplicate_pmids.update(in_row & seen_in_written)
+                    seen_in_written.update(in_row)
+                else:
+                    duplicate_pmids.update(in_row)
 
-                for pmid in decoded:
-                    if pmid not in pmid_counts:
-                        pmid_counts[pmid] = 0
-                    pmid_counts[pmid] += 1
-
-            duplicate_pmids = [pmid for pmid, count in pmid_counts.items() if count > 1]
             if not duplicate_pmids:
                 # data integrity for this n-gram is OK, no duplicate PMIDs found
                 continue
@@ -1105,6 +1117,8 @@ class Index():
                 data = row[2]
                 size = row[3]
 
+                if not _row_may_contain(data, duplicate_pmids):
+                    continue
                 decoded = _msgpack_load(data)
                 is_updated_row = False
 
