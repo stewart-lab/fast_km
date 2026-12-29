@@ -248,6 +248,258 @@ def test_year_censoring_matches_brute_force():
         assert idx.date_censor_pmids(set(), start, end) == set()
     assert idx.count_documents() == idx.n_documents
 
+def test_row_may_contain():
+    """The byte check never misses a PMID that is in the row."""
+    import random
+    import src.indexing.index as index_mod
+    rng = random.Random(5)
+    for _ in range(300):
+        pmids = rng.sample(range(1, 45_000_000), rng.randint(1, 300))
+        if rng.random() < 0.5:
+            data = set(pmids)
+        else:
+            data = {p: sorted(rng.sample(range(0, 70_000), rng.randint(1, 5))) for p in pmids}
+        row = index_mod._msgpack_dump(data)
+        present = set(rng.sample(pmids, rng.randint(1, min(5, len(pmids)))))
+        absent = {rng.randrange(1, 45_000_000) for _ in range(5)} - set(pmids)
+        assert index_mod._row_may_contain(row, present)
+        assert index_mod._row_may_contain(row, present | absent)
+    # small PMIDs are encoded differently; the check doesn't rule them out
+    assert index_mod._row_may_contain(index_mod._msgpack_dump({5, 70_000}), {12})
+
+def _all_ngram_data(idx):
+    """Every n-gram's merged PMID (and position) data across its shard rows."""
+    import src.indexing.index as index_mod
+    out = {}
+    for shard in idx._get_tables("shard_%"):
+        for ngram, data in idx._index.execute(f"SELECT ngram, data FROM {shard}"):
+            decoded = index_mod._msgpack_load(data)
+            merged = out.setdefault(ngram, set() if isinstance(decoded, set) else {})
+            for pmid in decoded:
+                assert pmid not in merged, f"PMID {pmid} is in more than one row of {ngram!r}"
+            merged.update(decoded)
+    return {ngram: data for ngram, data in out.items() if data}
+
+def test_revised_documents_match_fresh_index(temp_dir: str, monkeypatch):
+    """Revised documents that drop the same n-grams (so one n-gram loses several PMIDs at once),
+    indexed in batches smaller than the number of revisions, give the same index as indexing
+    the final versions from scratch. PMIDs are real-sized, so the byte check on rows is used."""
+    import random
+    import src.indexing.index as index_mod
+    _delete_temp_dir(temp_dir)
+    rng = random.Random(3)
+    words = ["cancer", "of", "the", "cervix", "cell", "growth", "in", "patients"]
+    def text(n):
+        return " ".join(rng.choice(words) for _ in range(n))
+
+    old = [Document(pmid=40_000_000 + p, pub_year=2020, title=text(5), abstract=text(40), origin="a.xml.gz") for p in range(1, 61)]
+    new = [Document(pmid=40_000_000 + p, pub_year=2021, title=text(5), abstract=text(40), origin="b.xml.gz") for p in range(1, 41)]
+    final = new + old[40:]
+
+    incremental = Index(os.path.join(temp_dir, "incremental"))
+    incremental.add_or_update_documents(old)
+    for _ in incremental.index_documents():
+        pass
+    incremental.add_or_update_documents(new)
+    monkeypatch.setattr(index_mod, "VERSION_CONFLICT_BATCH_SIZE", 7)  # 40 revisions -> 6 batches
+    for _ in incremental.index_documents():
+        pass
+
+    fresh = Index(os.path.join(temp_dir, "fresh"))
+    fresh.add_or_update_documents(final)
+    for _ in fresh.index_documents():
+        pass
+
+    assert _all_ngram_data(incremental) == _all_ngram_data(fresh)
+    for phrase in ["cancer of the", "the cervix", "patients", "growth in patients"]:
+        assert incremental.search_documents(phrase) == fresh.search_documents(phrase)
+    incremental.close()
+    fresh.close()
+    _delete_temp_dir(temp_dir)
+
+def test_revised_again_before_rerun_example(temp_dir: str):
+    """#113: a document revised, a run that stops after step 1, and a second revision before
+    the rerun. The middle version's n-grams must not end up in the index."""
+    _delete_temp_dir(temp_dir)
+    data_dir = os.path.join(temp_dir, "revised_twice_example")
+    def doc(pmid, abstract):
+        return Document(pmid=pmid, pub_year=2000, title="t", abstract=abstract, origin="x")
+
+    idx = Index(data_dir)
+    idx.add_or_update_documents([doc(1, "filler words 1"), doc(2, "filler words 2")])
+    for _ in idx.index_documents():
+        pass
+
+    idx.add_or_update_documents([doc(2, "now alpha beta gamma too")])
+    for progress in idx.index_documents():
+        if progress >= 0.25:
+            break
+    idx.close()
+
+    idx = Index(data_dir)
+    idx.add_or_update_documents([doc(2, "no phrase any more")])
+    for _ in idx.index_documents():
+        pass
+
+    assert idx.search_documents("alpha beta gamma") == set()
+    assert idx.search_documents("now alpha") == set()
+    assert idx.search_documents("now") == set()
+    assert idx.search_documents("no phrase any more") == {2}
+    assert idx.search_documents("filler words") == {1}
+
+    # every version that was marked indexed is resolved, so another run changes nothing
+    idx._corpus_cursor.execute("SELECT COUNT(*) FROM document_versions WHERE pmid = 2 AND is_indexed = 1")
+    assert idx._corpus_cursor.fetchone()[0] == 1
+    idx.close()
+    _delete_temp_dir(temp_dir)
+
+@pytest.mark.parametrize("crash_at", [0.25, 0.40, 0.60])
+def test_revised_again_after_crash_matches_fresh_index(temp_dir: str, monkeypatch, crash_at: float):
+    """Documents are revised, the run stops partway (after step 1, or partway through step 2
+    or 3), some of them and some others are revised again, and the run is resumed. The index
+    must equal one built from scratch from the final text, positions included."""
+    import random
+    import src.indexing.index as index_mod
+    _delete_temp_dir(temp_dir)
+    rng = random.Random(113)
+    words = ["cancer", "of", "the", "cervix", "cell", "growth", "in", "patients", "alpha", "beta"]
+    def text(n):
+        return " ".join(rng.choice(words) for _ in range(n))
+    def version(pmid, year):
+        return Document(pmid=40_000_000 + pmid, pub_year=year, title=text(5), abstract=text(30), origin=f"{year}.xml.gz")
+
+    v1 = [version(p, 2020) for p in range(1, 61)]
+    v2 = [version(p, 2021) for p in range(1, 41)]      # revised, then the run stops
+    v3 = [version(p, 2022) for p in range(21, 51)]     # revised again before the rerun (21-40), or once (41-50)
+    final = {d.pmid: d for d in v1 + v2 + v3}
+
+    monkeypatch.setattr(index_mod, "VERSION_CONFLICT_BATCH_SIZE", 7)
+    data_dir = os.path.join(temp_dir, "incremental")
+    idx = Index(data_dir)
+    idx.add_or_update_documents(v1)
+    for _ in idx.index_documents():
+        pass
+    idx.add_or_update_documents(v2)
+    for progress in idx.index_documents():
+        if progress >= crash_at:
+            break
+    idx.close()
+
+    idx = Index(data_dir)
+    idx.add_or_update_documents(v3)
+    for _ in idx.index_documents():
+        pass
+
+    fresh = Index(os.path.join(temp_dir, "fresh"))
+    fresh.add_or_update_documents(list(final.values()))
+    for _ in fresh.index_documents():
+        pass
+
+    assert _all_ngram_data(idx) == _all_ngram_data(fresh)
+    for phrase in ["cancer of the", "alpha beta", "the cervix", "growth in patients"]:
+        assert idx.search_documents(phrase) == fresh.search_documents(phrase), phrase
+    idx.close()
+    fresh.close()
+    _delete_temp_dir(temp_dir)
+
+class _SimulatedCrash(Exception):
+    pass
+
+class _CrashBetweenCommits:
+    """Wraps an Index's two connections so that, once armed, the n-th index commit goes through
+    and the corpus commit right after it raises: the run stops between the two commits."""
+    def __init__(self, idx, nth_index_commit: int):
+        self.armed = False
+        self.index_commits = 0
+        crash = self
+        class _Index:
+            def __getattr__(self, name):
+                return getattr(idx_conn, name)
+            def commit(self):
+                idx_conn.commit()
+                if crash.armed:
+                    crash.index_commits += 1
+        class _Corpus:
+            def __getattr__(self, name):
+                return getattr(corpus_conn, name)
+            def commit(self):
+                if crash.armed and crash.index_commits == nth_index_commit:
+                    raise _SimulatedCrash()
+                corpus_conn.commit()
+        idx_conn, corpus_conn = idx._index, idx._corpus
+        idx._index, idx._corpus = _Index(), _Corpus()
+
+def test_revised_after_crashes_with_multi_row_ngrams(temp_dir: str, monkeypatch):
+    """Ron's stress test (#107), made small enough for the suite: n-grams that span several shard
+    rows ('the', 'of the'), PMIDs below 65,536 (never byte-checked, always decoded) as well as
+    large ones spread over several documents_XXm tables, a run that stops after step 1 followed by
+    second revisions, and a resumed run that stops between the index and corpus commits of a
+    step 3 batch. After one more run, the index must equal a fresh build."""
+    import random
+    import src.indexing.index as index_mod
+    _delete_temp_dir(temp_dir)
+    monkeypatch.setattr(index_mod, "MAX_ROW_BYTES", 1_000)
+    monkeypatch.setattr(index_mod, "VERSION_CONFLICT_BATCH_SIZE", 7)
+    rng = random.Random(107)
+    words = ["cell", "growth", "tumor", "patients", "alpha", "beta"]
+    def version(pmid, year, common=True):
+        body = " ".join(rng.choice(words) for _ in range(6))
+        return Document(pmid=pmid, pub_year=year, title="t", abstract=f"effect of the {body}" if common else body, origin=f"{year}.xml.gz")
+
+    pmids = list(range(1, 151))                                                          # small: decoded
+    pmids += [m * 1_000_000 + k for m in range(30, 34) for k in range(1, 41)]            # large, 4 tables
+    v1 = {p: version(p, 2020) for p in pmids}
+    revised = rng.sample(pmids, 120)
+    v2 = {p: version(p, 2021, common=rng.random() < 0.5) for p in revised}               # half drop "of the"
+    revised_again = rng.sample(revised, 60) + rng.sample([p for p in pmids if p not in v2], 20)
+    v3 = {p: version(p, 2022, common=rng.random() < 0.5) for p in revised_again}
+    final = {**v1, **v2, **v3}
+
+    data_dir = os.path.join(temp_dir, "incremental")
+    idx = Index(data_dir)
+    idx.add_or_update_documents(list(v1.values()))
+    for _ in idx.index_documents():
+        pass
+    idx.add_or_update_documents(list(v2.values()))
+    for progress in idx.index_documents():
+        if progress >= 0.25:  # stop after step 1
+            break
+    idx.close()
+
+    idx = Index(data_dir)
+    idx.add_or_update_documents(list(v3.values()))
+    crash = _CrashBetweenCommits(idx, nth_index_commit=2)
+    with pytest.raises(_SimulatedCrash):
+        for progress in idx.index_documents():
+            if progress >= 0.5:  # defragmenting done; crash in the 2nd batch of step 3
+                crash.armed = True
+    idx.close()
+
+    idx = Index(data_dir)
+    for _ in idx.index_documents():
+        pass
+
+    fresh = Index(os.path.join(temp_dir, "fresh"))
+    fresh.add_or_update_documents(list(final.values()))
+    for _ in fresh.index_documents():
+        pass
+
+    # the test only means something if common n-grams really span several rows
+    rows_per_ngram = {}
+    for shard in idx._get_tables("shard_%"):
+        for (ngram,) in idx._index.execute(f"SELECT ngram FROM {shard}"):
+            rows_per_ngram[ngram] = rows_per_ngram.get(ngram, 0) + 1
+    assert rows_per_ngram["the"] > 1 and rows_per_ngram["of the"] > 1
+
+    assert _all_ngram_data(idx) == _all_ngram_data(fresh)
+    for phrase in ["effect of the", "the cell", "tumor patients", "alpha"]:
+        assert idx.search_documents(phrase) == fresh.search_documents(phrase), phrase
+    idx._corpus_cursor.execute("SELECT COUNT(*) FROM (SELECT pmid FROM document_versions WHERE is_indexed = 1 GROUP BY pmid HAVING COUNT(*) > 1)")
+    assert idx._corpus_cursor.fetchone()[0] == 0
+    idx.close()
+    fresh.close()
+    _delete_temp_dir(temp_dir)
+
 def _delete_temp_dir(temp_dir: str):
     if os.path.exists(temp_dir):
         for root, dirs, files in os.walk(temp_dir, topdown=False):
