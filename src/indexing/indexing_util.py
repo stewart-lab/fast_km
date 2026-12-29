@@ -4,8 +4,9 @@ from src.documents.document import Document
 # tokens are runs of word characters, as Python's re module defines them. The index was built
 # with these exact rules, so they must not change: a token split differently in new documents
 # or in queries than in the index makes searches miss. (nltk's RegexpTokenizer did the same
-# until nltk 3.10, which runs the pattern with different rules and drops characters like the
-# '²' in 'r²'. requirements.txt doesn't pin nltk, so an image rebuild would have switched.)
+# until nltk 3.10.3, which runs the pattern with different rules and drops characters like the
+# '²' in 'r²'. requirements.txt didn't pin nltk, so images built from late August 2026 had it;
+# scripts/fix_nltk_310_tokens.py fixes the documents they indexed.)
 word_tokenizer = re.compile(r"\w+") # remove all non-word characters
 word_tokenizer_lop = re.compile(r"\w+|[&|()]") # keep logical operators as separate tokens
 logical_operators = ['&', '|', '(', ')']
