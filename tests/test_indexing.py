@@ -280,10 +280,12 @@ def _all_ngram_data(idx):
             merged.update(decoded)
     return {ngram: data for ngram, data in out.items() if data}
 
-def test_revised_documents_match_fresh_index(temp_dir: str, monkeypatch):
+@pytest.mark.parametrize("max_row_bytes", [1_000_000, 200, 64])  # 64: most n-grams span several rows
+def test_revised_documents_match_fresh_index(temp_dir: str, monkeypatch, max_row_bytes: int):
     """Revised documents that drop the same n-grams (so one n-gram loses several PMIDs at once),
     indexed in batches smaller than the number of revisions, give the same index as indexing
-    the final versions from scratch. PMIDs are real-sized, so the byte check on rows is used."""
+    the final versions from scratch. PMIDs are real-sized, so the byte check on rows is used.
+    With small rows, revisions leave duplicates for defragmentation's integrity check to fix."""
     import random
     import src.indexing.index as index_mod
     _delete_temp_dir(temp_dir)
@@ -292,10 +294,15 @@ def test_revised_documents_match_fresh_index(temp_dir: str, monkeypatch):
     def text(n):
         return " ".join(rng.choice(words) for _ in range(n))
 
-    old = [Document(pmid=40_000_000 + p, pub_year=2020, title=text(5), abstract=text(40), origin="a.xml.gz") for p in range(1, 61)]
-    new = [Document(pmid=40_000_000 + p, pub_year=2021, title=text(5), abstract=text(40), origin="b.xml.gz") for p in range(1, 41)]
+    # spread over 4 documents_XXm tables: each gives an n-gram its own fragment, so a merge split
+    # over several rows can put a revised document's old and new versions in different rows
+    def pmid(p):
+        return 30_000_000 + (p % 4) * 1_000_000 + p
+    old = [Document(pmid=pmid(p), pub_year=2020, title=text(5), abstract=text(40), origin="a.xml.gz") for p in range(1, 61)]
+    new = [Document(pmid=pmid(p), pub_year=2021, title=text(5), abstract=text(40), origin="b.xml.gz") for p in range(1, 41)]
     final = new + old[40:]
 
+    monkeypatch.setattr(index_mod, "MAX_ROW_BYTES", max_row_bytes)
     incremental = Index(os.path.join(temp_dir, "incremental"))
     incremental.add_or_update_documents(old)
     for _ in incremental.index_documents():
@@ -498,6 +505,30 @@ def test_revised_after_crashes_with_multi_row_ngrams(temp_dir: str, monkeypatch)
     assert idx._corpus_cursor.fetchone()[0] == 0
     idx.close()
     fresh.close()
+    _delete_temp_dir(temp_dir)
+
+def test_step_3_reports_done_only_once_committed(temp_dir: str, monkeypatch):
+    """A caller that stops once progress reaches the end of step 3 (0.75) gets step 3's deletions:
+    progress within a batch stays below where the batch's commit takes it, even when the batch's
+    n-gram count is a multiple of the reporting interval."""
+    import src.indexing.index as index_mod
+    _delete_temp_dir(temp_dir)
+    def doc(pmid, abstract):
+        return Document(pmid=pmid, pub_year=2000, title="t", abstract=abstract, origin="x")
+    idx = Index(os.path.join(temp_dir, "progress"))
+    # each old version has 5 n-grams the new one lacks; 1,000 documents -> 5,000 n-grams
+    idx.add_or_update_documents([doc(p, f"w{p}a w{p}b w{p}c") for p in range(1, 1001)])
+    for _ in idx.index_documents():
+        pass
+    idx.add_or_update_documents([doc(p, "delta") for p in range(1, 1001)])
+    for progress in idx.index_documents():
+        if progress >= 0.75:
+            break
+    idx.close()
+    idx = Index(os.path.join(temp_dir, "progress"))
+    assert idx._get_ngram_data("w1a") == set()
+    assert idx._get_ngram_data("w1000b w1000c") == dict()
+    idx.close()
     _delete_temp_dir(temp_dir)
 
 def _delete_temp_dir(temp_dir: str):
