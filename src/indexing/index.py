@@ -1080,13 +1080,21 @@ class Index():
             # ngram does not occur in any document
             return set() if ' ' not in ngram else dict()
 
-        data = None
-        for row in rows:
-            pmids_maybe_with_positions = _msgpack_load(row[0])
-            if data is None:
-                data = pmids_maybe_with_positions
-            else:
-                data.update(pmids_maybe_with_positions)
+        if ' ' not in ngram:
+            # a unigram's rows are lists of PMIDs: add them all to one set, instead of making a
+            # set of each row and then adding those to the first, which hashed every PMID twice
+            # (a third of the time this took for a common word)
+            data = set()
+            for row in rows:
+                data.update(msgpack.loads(row[0]))
+        else:
+            data = None
+            for row in rows:
+                pmids_with_positions = _msgpack_load(row[0])
+                if data is None:
+                    data = pmids_with_positions
+                else:
+                    data.update(pmids_with_positions)
 
         # cache expensive ngram data in memory if it's going to be used a lot
         if len(data) > 1_000_000 and ngram in self._bi_grams_maybe_should_cache:
