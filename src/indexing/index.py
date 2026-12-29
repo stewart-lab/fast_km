@@ -734,8 +734,8 @@ class Index():
         if top_n < 1:
             return list()
 
-        _sorted = sorted(pmids, key=lambda pmid: (self.pmid_to_pub_year[pmid], pmid), reverse=True)
-        return _sorted[:top_n]
+        pmid_array = _pmid_array(pmids)
+        return _top_n_by(self.pmid_to_pub_year[pmid_array], pmid_array, top_n)
     
     def top_n_pmids_by_citation_count(self, pmids: set[int], top_n: int = 10) -> list[int]:
         """Given a set of PMIDs, return the top N PMIDs by citation count (highest first). PMID is used as a tiebreaker."""
@@ -745,8 +745,8 @@ class Index():
         if not self.pmid_to_citation_count.size:
             raise FastKmException("Citation counts not loaded, cannot sort by citation count")
 
-        _sorted = sorted(pmids, key=lambda pmid: (self.pmid_to_citation_count[pmid], pmid), reverse=True)
-        return _sorted[:top_n]
+        pmid_array = _pmid_array(pmids)
+        return _top_n_by(self.pmid_to_citation_count[pmid_array], pmid_array, top_n)
 
     def top_n_pmids_by_impact_factor(self, pmids: set[int], top_n: int = 10) -> list[int]:
         """Given a set of PMIDs, return the top N PMIDs by impact factor (highest first). 
@@ -760,8 +760,12 @@ class Index():
             raise FastKmException("Citation counts not loaded, cannot sort by impact factor")
 
         current_year = datetime.datetime.now().year
-        _sorted = sorted(pmids, key=lambda pmid: (self.pmid_to_citation_count[pmid] / (current_year - self.pmid_to_pub_year[pmid] + 0.5), pmid), reverse=True)
-        return _sorted[:top_n]
+        pmid_array = _pmid_array(pmids)
+        # in uint16, like the years: a year after this one wraps around to a large age, as it did
+        # when this was worked out one PMID at a time with numpy scalars
+        ages = np.uint16(current_year) - self.pmid_to_pub_year[pmid_array]
+        impact_factors = self.pmid_to_citation_count[pmid_array] / (ages + 0.5)
+        return _top_n_by(impact_factors, pmid_array, top_n)
 
     def close(self) -> None:
         """Close the index"""
@@ -1319,6 +1323,22 @@ def _cheapest_bi_gram_cover(sizes: list[int]) -> list[int]:
         cost, offsets = min(candidates, key=lambda c: c[0])
         best.append((cost + sizes[i], offsets + [i]))
     return best[-1][1]
+
+def _pmid_array(pmids: set[int]) -> np.ndarray:
+    return np.fromiter(pmids, dtype=np.int64, count=len(pmids))
+
+def _top_n_by(keys: np.ndarray, pmids: np.ndarray, top_n: int) -> list[int]:
+    """The top_n PMIDs with the highest keys, highest first, and the highest PMID first among
+    equal keys. Sorting every PMID in Python took seconds for a pair with a million shared PMIDs;
+    this sorts only the ones that can be in the top N."""
+    if top_n < len(keys):
+        # the smallest key in the top N: only PMIDs with at least that key can be in it (more than
+        # top_n of them if others tie with it, which the sort below settles by PMID)
+        threshold = np.partition(keys, len(keys) - top_n)[len(keys) - top_n]
+        in_top = keys >= threshold
+        keys, pmids = keys[in_top], pmids[in_top]
+    order = np.lexsort((pmids, keys))[::-1]  # by key, then PMID, highest first
+    return pmids[order[:top_n]].tolist()
 
 def _pmid_to_table_name(pmid: int) -> str:
     return f'documents_{(pmid // 1_000_000):02d}m'
