@@ -871,3 +871,35 @@ def test_phrase_search_matches_brute_force(temp_dir: str):
     assert loads and len(loads) == len(set(loads)), loads
     idx.close()
     _delete_temp_dir(temp_dir)
+
+
+def test_top_n_pmids_match_sorting_every_pmid(temp_dir: str):
+    import datetime
+    import random
+    import warnings
+    import numpy as np
+    _delete_temp_dir(temp_dir)
+    idx = Index(os.path.join(temp_dir, "top_n"))
+    rng = random.Random(0)
+    current_year = datetime.datetime.now().year
+    n = 3000
+    # few distinct years and citation counts, so there are many ties for the PMID to break; a
+    # few years after this one, which wrap around in uint16 when the age is worked out
+    idx.pmid_to_pub_year = np.array([0] + [rng.choice([1990, 2001, 2015, current_year, current_year + 1]) for _ in range(n)], dtype=np.uint16)
+    idx.pmid_to_citation_count = np.array([0] + [rng.choice([0, 0, 1, 7, 7, 300]) for _ in range(n)], dtype=np.uint32)
+
+    def by_sorting(key, pmids, top_n):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # the uint16 wrap-around
+            return sorted(pmids, key=lambda pmid: (key(pmid), pmid), reverse=True)[:top_n] if top_n > 0 else []
+
+    year = lambda pmid: idx.pmid_to_pub_year[pmid]
+    citations = lambda pmid: idx.pmid_to_citation_count[pmid]
+    impact = lambda pmid: idx.pmid_to_citation_count[pmid] / (current_year - idx.pmid_to_pub_year[pmid] + 0.5)
+    for pmids in (set(), {17}, set(rng.sample(range(1, n + 1), 500)), set(range(1, n + 1))):
+        for top_n in (0, 1, 10, 499, 500, 501, 10_000):
+            assert idx.top_n_pmids_by_year(pmids, top_n) == by_sorting(year, pmids, top_n)
+            assert idx.top_n_pmids_by_citation_count(pmids, top_n) == by_sorting(citations, pmids, top_n)
+            assert idx.top_n_pmids_by_impact_factor(pmids, top_n) == by_sorting(impact, pmids, top_n)
+    idx.close()
+    _delete_temp_dir(temp_dir)
