@@ -7,6 +7,8 @@ import requests
 from postmarker.core import PostmarkClient
 from src.documents.xml_parsing import read_xml_content, parse_xml_content
 from src.global_vars import data_dir, fastapi_port
+from src.indexing.build_synonym_tables import build_synonym_tables
+from src.indexing.index import _pmid_to_table_name
 
 port = fastapi_port
 km_url = 'http://localhost:' + str(port) + '/api/kinderminer'
@@ -28,6 +30,7 @@ def populate_db():
 
     # add docs
     os.makedirs(xml_folder, exist_ok=True)
+    changed_tables = set()  # document tables that get new or revised documents, for abbreviation mining
     for file in files_to_download:
         ftp_dir = file[0]
         remote_filename = file[1]
@@ -36,6 +39,7 @@ def populate_db():
         for doc in docs:
             doc.citation_count = None
         payload = {"documents": [doc.to_dict() for doc in docs]}
+        changed_tables.update(_pmid_to_table_name(doc.pmid) for doc in docs)
 
         response = requests.post(doc_url, json=payload).json()
         print(f"Added {len(payload['documents']):,} documents from {remote_filename}")
@@ -91,6 +95,17 @@ def populate_db():
             break
         time.sleep(60)
 
+    # refresh the synonym tables /api/expand uses: a new MeSH year if NLM has released one, and
+    # abbreviations mined from the documents just added. a failure here doesn't affect the index,
+    # so it's reported in the email rather than raised
+    synonym_summary = "Synonym tables: not refreshed (indexing didn't finish)"
+    if response['status'] == 'finished':
+        try:
+            synonym_summary = build_synonym_tables(data_dir, changed_tables=sorted(changed_tables))
+        except Exception as e:
+            synonym_summary = f"Synonym tables: refresh failed: {e}"
+        print(synonym_summary)
+
     elapsed_time = time.perf_counter() - start_time
 
     # send email to notify admins of index update status
@@ -100,7 +115,8 @@ def populate_db():
     email_subj_prepend = os.getenv('EMAIL_SUBJECT_PREPEND', "")
     email_subject = f"{email_subj_prepend}indexing {response.get('status', '(unknown status)')}"
     email_body = f"Elapsed time: {(elapsed_time / 3600):.2f} hours<br>" + \
-        f"XML files: {len(files_to_download)}"
+        f"XML files: {len(files_to_download)}<br>" + \
+        synonym_summary
 
     for email in [e for e in email_sendto.split(",") if e]:
         _send_email(email_sender, email, email_subject, email_body, email_token)

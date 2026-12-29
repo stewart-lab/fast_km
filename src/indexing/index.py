@@ -1063,6 +1063,17 @@ class Index():
         # an ngram already in memory is nearly free to use
         return [1 if ngram in self._ngram_cache else self._stored_ngram_size(ngram) for ngram in ngrams]
 
+    def stored_ngram_sizes(self, ngrams: list[str]) -> list[int]:
+        """Stored size of each ngram's data in bytes (0 if it occurs nowhere), without loading
+        it: a measure of how common an ngram is, for synonym expansion's rules. Unlike
+        _get_ngram_sizes, ngrams held in memory get their real size."""
+        return [self._stored_ngram_size(ngram) for ngram in ngrams]
+
+    def phrase_document_count(self, phrase: str) -> int:
+        """How many documents have this phrase (already normalized, as search does), for synonym
+        expansion's rules. Unlike search_documents, it doesn't add the phrase to the disk cache."""
+        return len(self._search_index(phrase))
+
     def _stored_ngram_size(self, ngram: str) -> int:
         self._idx_cursor.execute(f'''SELECT SUM(size) FROM {_ngram_to_shard_name(ngram)} WHERE ngram = ?''', (ngram,))
         return self._idx_cursor.fetchone()[0] or 0
