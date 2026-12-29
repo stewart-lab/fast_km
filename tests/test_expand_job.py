@@ -75,7 +75,7 @@ def test_query_over_the_subterm_limit_falls_back_to_the_term(data_dir: str, monk
     # if expansion ever produced more subterms than search allows, the query would match
     # nothing; the term as typed is returned instead
     too_many = [f"name {i}" for i in range(synonyms.MAX_SUBTERMS + 1)]
-    monkeypatch.setattr(synonyms, "expansion", lambda term, data_dir, ngram_sizes: [(term, too_many)])
+    monkeypatch.setattr(synonyms, "expansion", lambda term, data_dir, *rules: [(term, too_many)])
     result = run_expand_job(ExpandJobParams(terms=["heart attack"]))[0]
     assert result["query"] == "heart attack" and result["subterms"] == []
 

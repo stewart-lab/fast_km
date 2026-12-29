@@ -148,7 +148,9 @@ def submit_kinderminer_job(params: KinderMinerJobParams, authorized: bool = Depe
 def submit_expand_job(params: ExpandJobParams, authorized: bool = Depends(verify_password)) -> JSONResponse:
     """Expand terms with their synonyms, plurals and other spellings. Each result's 'query' is an
     ordinary query (an OR-group of variants per subterm) to edit and submit as a KinderMiner term."""
-    result = queue_job(run_expand_job, 'HIGH', params)
+    # like KinderMiner jobs: a long term list (up to 10,000) shouldn't hold up interactive queries
+    priority = 'HIGH' if len(params.terms) <= 50 else 'MEDIUM'
+    result = queue_job(run_expand_job, priority, params)
     return JSONResponse(content=result, status_code=202)
 
 @app.post("/api/hypothesis_eval", tags=hyp_tags, status_code=status.HTTP_202_ACCEPTED)

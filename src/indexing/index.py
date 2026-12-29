@@ -1069,6 +1069,11 @@ class Index():
         _get_ngram_sizes, ngrams held in memory get their real size."""
         return [self._stored_ngram_size(ngram) for ngram in ngrams]
 
+    def phrase_document_count(self, phrase: str) -> int:
+        """How many documents have this phrase (already normalized, as search does), for synonym
+        expansion's rules. Unlike search_documents, it doesn't add the phrase to the disk cache."""
+        return len(self._search_index(phrase))
+
     def _stored_ngram_size(self, ngram: str) -> int:
         self._idx_cursor.execute(f'''SELECT SUM(size) FROM {_ngram_to_shard_name(ngram)} WHERE ngram = ?''', (ngram,))
         return self._idx_cursor.fetchone()[0] or 0
