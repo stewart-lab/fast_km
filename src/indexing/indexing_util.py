@@ -1,9 +1,14 @@
 import re
-import nltk
 from src.documents.document import Document
 
-word_tokenizer = nltk.RegexpTokenizer(r"\w+") # remove all non-word characters
-word_tokenizer_lop = nltk.RegexpTokenizer(r"\w+|[&|()]") # keep logical operators as separate tokens
+# tokens are runs of word characters, as Python's re module defines them. The index was built
+# with these exact rules, so they must not change: a token split differently in new documents
+# or in queries than in the index makes searches miss. (nltk's RegexpTokenizer did the same
+# until nltk 3.10.3, which runs the pattern with different rules and drops characters like the
+# '²' in 'r²'. requirements.txt didn't pin nltk, so images built from late August 2026 had it;
+# scripts/fix_nltk_310_tokens.py fixes the documents they indexed.)
+word_tokenizer = re.compile(r"\w+") # remove all non-word characters
+word_tokenizer_lop = re.compile(r"\w+|[&|()]") # keep logical operators as separate tokens
 logical_operators = ['&', '|', '(', ')']
 
 def sanitize_term_for_search(term: str, keep_logical_operators=True, text_parentheses=True) -> str:
@@ -127,9 +132,9 @@ def _tokenize_text(text: str, keep_logical_operators: bool) -> list[str]:
     # we replace underscore with a space here, which is a non-word character in regex.
     text = text.lower().strip().replace('_', ' ')
     if not keep_logical_operators:
-        tokens = word_tokenizer.tokenize(text)
+        tokens = word_tokenizer.findall(text)
     else:
-        tokens = word_tokenizer_lop.tokenize(text)
+        tokens = word_tokenizer_lop.findall(text)
 
     return tokens
 

@@ -29,6 +29,7 @@ RUN apt-get update && apt-get install -y sqlite3
 ## so that we don't have to reinstall packages if only source code changes.
 COPY src /app/src
 COPY app.py /app/app.py
+COPY scripts /app/scripts
 
 ## run the app on running the container
 ENTRYPOINT ["python", "-u", "app.py"]

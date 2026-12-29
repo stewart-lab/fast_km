@@ -19,6 +19,11 @@ def test_tokenization():
     assert "brown fox" not in tokens
     assert "brown fox jumped" not in tokens
 
+def test_tokenization_keeps_superscripts_and_subscripts():
+    """The index was built with re's word characters, which include superscripts and subscripts."""
+    assert util._tokenize_text("Pearson r² and IC₅₀ of χ² tests", keep_logical_operators=False) == ["pearson", "r²", "and", "ic₅₀", "of", "χ²", "tests"]
+    assert util._tokenize_text("r² & (cm²|χ²)", keep_logical_operators=True) == ["r²", "&", "(", "cm²", "|", "χ²", ")"]
+
 def test_sanitize_term():
     term = "my_search & term"
     sanitized = util.sanitize_term_for_search(term, keep_logical_operators=True)
@@ -810,6 +815,52 @@ def test_step_3_reports_done_only_once_committed(temp_dir: str, monkeypatch):
     assert idx._get_ngram_data("w1a") == set()
     assert idx._get_ngram_data("w1000b w1000c") == dict()
     idx.close()
+
+
+def test_fix_documents_indexed_with_nltk_310_tokens(temp_dir: str, monkeypatch):
+    """scripts/fix_nltk_310_tokens.py, with a stand-in for nltk 3.10's tokenizer (it drops '²' and
+    '⁶'), followed by an indexing run, gives the index a fresh build with the current tokens gives.
+    Covers indexed documents, a revised document pending with the old tokens' version still
+    indexed, and an old version whose text needed fixing although the new one doesn't."""
+    import re
+    import types
+    from scripts import fix_nltk_310_tokens as fix_script
+    _delete_temp_dir(temp_dir)
+    old_findall = re.compile(r"(?:(?![²⁶])\w)+").findall
+
+    def doc(pmid, abstract, year=2020):
+        return Document(pmid=pmid, pub_year=year, title="t", abstract=abstract, origin=f"{year}.xml")
+    first = [doc(1, "an r² value of the m⁶a methylation"), doc(2, "plain words only here"),
+             doc(30_000_001, "co₂ and m⁶a in the r² fit"), doc(30_000_002, "the m⁶a reader protein"),
+             doc(3, "r² is high")]
+    revised = [doc(30_000_002, "the reader protein, revised", 2021), doc(3, "r² is now m⁶a", 2021)]
+    final = {d.pmid: d for d in first + revised}
+
+    # indexed with the old tokens; the revisions arrive but aren't indexed yet
+    idx = Index(os.path.join(temp_dir, "old"))
+    monkeypatch.setattr(util, "word_tokenizer", types.SimpleNamespace(findall=old_findall))
+    idx.add_or_update_documents(first)
+    for _ in idx.index_documents():
+        pass
+    idx.add_or_update_documents(revised)
+    monkeypatch.undo()
+
+    assert fix_script.differing_characters(old_findall) == {"²", "⁶"}
+    n_documents, n_ngrams = fix_script.fix(idx, old_findall)
+    assert n_documents == 4 and n_ngrams > 0  # all but the plain one
+    for _ in idx.index_documents():
+        pass
+    fixed = _all_ngram_data(idx)
+    assert idx.search_documents("m⁶a") == {1, 3, 30_000_001}
+    assert idx.search_documents("m a") == set()
+    idx.close()
+
+    fresh = Index(os.path.join(temp_dir, "fresh"))
+    fresh.add_or_update_documents(list(final.values()))
+    for _ in fresh.index_documents():
+        pass
+    assert fixed == _all_ngram_data(fresh)
+    fresh.close()
     _delete_temp_dir(temp_dir)
 
 def _delete_temp_dir(temp_dir: str):
