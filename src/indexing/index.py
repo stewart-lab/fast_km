@@ -428,7 +428,8 @@ class Index():
             # one batch that takes a while, so report progress within it too
             for i, ngram in enumerate(sorted(deleted_ngram_pmids, key=_ngram_to_shard_name)):
                 self._delete_pmids_from_ngram(ngram, deleted_ngram_pmids[ngram])
-                if i % 5_000 == 4_999:
+                if i % 5_000 == 4_999 and i + 1 < len(deleted_ngram_pmids):
+                    # (the batch is done when it's committed, below)
                     done = batch_start + len(batch) * (i + 1) / len(deleted_ngram_pmids)
                     yield done / len(conflict_pmids) * 0.25 + 0.5
 
