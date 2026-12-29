@@ -302,46 +302,52 @@ class Index():
 
         docs_indexed = 0
         doc_batch_size = DOCUMENT_BATCH_SIZE
-        for doc_table in doc_tables_need_indexing:
-            # index the documents in this table. batches are tokenized in worker processes (see
-            # INDEXING_WORKERS), a few ahead of the one being written; they're written in order,
-            # so the fragments are the same as tokenizing them here
-            self._corpus_cursor.execute(f'''SELECT pmid, pub_year, title, abstract, origin FROM {doc_table} WHERE is_indexed = 0''')
-            batches = iter(lambda: self._corpus_cursor.fetchmany(doc_batch_size), [])
-            batch_args = ((batch, cached_phrase_matcher) for batch in batches)
-            for (batch, _), (fragments, phrase_matches) in _map_in_order(_encoded_fragments, batch_args, max_in_flight=INDEXING_WORKERS + 1, yield_args=True):
-                # record these documents and the cached phrases they contain (found by the worker,
-                # which has the text). committed with the batch below, so a crashed run can be
-                # resumed without losing them. a document revised again before a resumed run is
-                # indexed twice in the same tracking window, so its earlier version's matches are
-                # cleared first
-                for pmid, phrases in phrase_matches:
-                    self._idx_cursor.execute('''INSERT OR IGNORE INTO query_cache_delta_docs (pmid) VALUES (?)''', (pmid,))
-                    if self._idx_cursor.rowcount == 0: # already recorded in this window
-                        self._idx_cursor.execute('''DELETE FROM query_cache_delta_matches WHERE pmid = ?''', (pmid,))
-                    for phrase in phrases:
-                        self._idx_cursor.execute('''INSERT OR IGNORE INTO query_cache_delta_matches (term, pmid) VALUES (?, ?)''', (phrase, pmid))
 
-                for fragmented_shard, shard_fragments in fragments:
-                    self._idx_cursor.execute(f'''CREATE TABLE IF NOT EXISTS {fragmented_shard} (ngram TEXT, data BLOB)''')
-                    self._idx_cursor.executemany(f'''INSERT INTO {fragmented_shard} (ngram, data) VALUES (?, ?)''', shard_fragments)
+        def batches_to_index():
+            # each table's documents to index, a batch at a time (a batch doesn't span tables)
+            for doc_table in doc_tables_need_indexing:
+                select_cursor = self._corpus.cursor()
+                select_cursor.execute(f'''SELECT pmid, pub_year, title, abstract, origin FROM {doc_table} WHERE is_indexed = 0''')
+                while batch := select_cursor.fetchmany(doc_batch_size):
+                    yield batch, doc_table, cached_phrase_matcher
+                select_cursor.close()
 
-                # mark the documents as indexed
-                update_cursor = self._corpus.cursor()
-                for doc_row in batch:
-                    pmid = doc_row[0]
-                    update_cursor.execute(f'''UPDATE {doc_table} SET is_indexed = 1 WHERE pmid = ?''', (pmid,))
+        # batches are tokenized in worker processes (see INDEXING_WORKERS), a few ahead of the one
+        # being written, with one pool for all the tables (a weekly update's documents are spread
+        # over many tables, most with only a few). they're written in order, so the fragments are
+        # the same as tokenizing them here
+        for (batch, doc_table, _), (fragments, phrase_matches) in _map_in_order(_encoded_fragments, batches_to_index(), max_in_flight=INDEXING_WORKERS + 1, yield_args=True):
+            # record these documents and the cached phrases they contain (found by the worker,
+            # which has the text). committed with the batch below, so a crashed run can be resumed
+            # without losing them. a document revised again before a resumed run is indexed twice
+            # in the same tracking window, so its earlier version's matches are cleared first
+            for pmid, phrases in phrase_matches:
+                self._idx_cursor.execute('''INSERT OR IGNORE INTO query_cache_delta_docs (pmid) VALUES (?)''', (pmid,))
+                if self._idx_cursor.rowcount == 0: # already recorded in this window
+                    self._idx_cursor.execute('''DELETE FROM query_cache_delta_matches WHERE pmid = ?''', (pmid,))
+                for phrase in phrases:
+                    self._idx_cursor.execute('''INSERT OR IGNORE INTO query_cache_delta_matches (term, pmid) VALUES (?, ?)''', (phrase, pmid))
 
-                # commit the batch
-                self._index.commit()
-                self._corpus.commit()
-                update_cursor.close()
+            for fragmented_shard, shard_fragments in fragments:
+                self._idx_cursor.execute(f'''CREATE TABLE IF NOT EXISTS {fragmented_shard} (ngram TEXT, data BLOB)''')
+                self._idx_cursor.executemany(f'''INSERT INTO {fragmented_shard} (ngram, data) VALUES (?, ?)''', shard_fragments)
 
-                # calculate/report progress.
-                # this is step 1 of 4, so max progress is 25% for this step.
-                docs_indexed += len(batch)
-                progress = (docs_indexed / n_docs_need_indexing) * 0.25
-                yield progress
+            # mark the documents as indexed
+            update_cursor = self._corpus.cursor()
+            for doc_row in batch:
+                pmid = doc_row[0]
+                update_cursor.execute(f'''UPDATE {doc_table} SET is_indexed = 1 WHERE pmid = ?''', (pmid,))
+
+            # commit the batch
+            self._index.commit()
+            self._corpus.commit()
+            update_cursor.close()
+
+            # calculate/report progress.
+            # this is step 1 of 4, so max progress is 25% for this step.
+            docs_indexed += len(batch)
+            progress = (docs_indexed / n_docs_need_indexing) * 0.25
+            yield progress
 
         # step 1 of 4 complete
         progress = 0.25
@@ -1164,12 +1170,13 @@ def _map_in_order(function, args_iterable, max_in_flight: int, yield_args: bool 
             args, future = pending.popleft()
             yield (args, future.result()) if yield_args else future.result()
 
-def _encoded_fragments(batch: list[tuple], cached_phrase_matcher: dict[tuple[str, str], list[tuple[str, tuple[str, ...]]]] | None = None
+def _encoded_fragments(batch: list[tuple], doc_table: str, cached_phrase_matcher: dict[tuple[str, str], list[tuple[str, tuple[str, ...]]]] | None = None
                        ) -> tuple[list[tuple[str, list[tuple[str, bytes]]]], list[tuple[int, list[str]]]]:
     """Index a batch of document rows (pmid, pub_year, title, abstract, origin): for each fragmented
     shard, in order, its (ngram, encoded data) fragments. With a cached_phrase_matcher (see
     _start_query_cache_tracking), also each document's (pmid, cached phrases it contains), in
-    batch order. Can run in another process."""
+    batch order. Can run in another process. (doc_table, the batch's table, isn't needed here;
+    it's passed so the caller gets it back with the result.)"""
     index_update = dict()
     phrase_matches = list[tuple[int, list[str]]]()
     for doc_row in batch:
