@@ -871,3 +871,34 @@ def test_phrase_search_matches_brute_force(temp_dir: str):
     assert loads and len(loads) == len(set(loads)), loads
     idx.close()
     _delete_temp_dir(temp_dir)
+
+
+def test_msgpack_map_keys_match_decoding():
+    import msgpack
+    import random
+    from src.indexing.index import _msgpack_map_keys
+    rng = random.Random(0)
+    maps = [
+        {},
+        {5: [0]},
+        {1: [3, 200, 70_000], 2**31: [1]},  # small and large PMIDs, positions of every width
+        {rng.randrange(1, 2**32): [rng.randrange(1000) for _ in range(rng.randrange(1, 5))] for _ in range(20)},  # map 16
+        {pmid: [pmid % 300] for pmid in range(60_000, 140_000)},  # map 32
+    ]
+    for data in maps:
+        assert _msgpack_map_keys(msgpack.dumps(data)) == list(data)
+
+
+def test_bi_gram_search_uses_only_keys(temp_dir: str, monkeypatch):
+    import src.indexing.index as index_module
+    _delete_temp_dir(temp_dir)
+    monkeypatch.setattr(index_module, "MAX_ROW_BYTES", 40)  # several rows per bi-gram
+    idx = Index(os.path.join(temp_dir, "bi_gram_keys"))
+    idx.add_or_update_documents([Document(pmid=pmid, pub_year=2020, title="x", abstract=f"breast cancer w{pmid} breast cancer" if pmid % 3 else f"cancer breast w{pmid}", origin="test.xml.gz") for pmid in range(1, 200)])
+    for _progress in idx.index_documents():
+        pass
+    assert idx.search_documents("breast cancer") == {pmid for pmid in range(1, 200) if pmid % 3}
+    assert idx.search_documents("cancer breast") == {pmid for pmid in range(1, 200) if not pmid % 3}
+    assert idx.search_documents("breast cancer w5 breast") == {5}  # a longer phrase still uses positions
+    idx.close()
+    _delete_temp_dir(temp_dir)

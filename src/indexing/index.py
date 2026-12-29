@@ -1012,6 +1012,16 @@ class Index():
     def _search_index(self, subterm: str) -> set[int]:
         gram_n = util.get_ngram_n(subterm)
 
+        if gram_n == 2 and subterm not in self._ngram_cache:
+            # only the bi-gram's PMIDs are needed, not where they occur in each document:
+            # read the keys and skip the position lists, which takes about half the time of
+            # decoding them
+            self._idx_cursor.execute(f'''SELECT data FROM {_ngram_to_shard_name(subterm)} WHERE ngram = ?''', (subterm,))
+            pmids = set[int]()
+            for (data,) in self._idx_cursor.fetchall():
+                pmids.update(_msgpack_map_keys(data))
+            return pmids
+
         if gram_n <= 2:
             data = self._get_ngram_data(subterm)
             return data if isinstance(data, set) else set(data)
@@ -1378,6 +1388,16 @@ def _find_cached_phrases(doc: Document, matcher: dict[tuple[str, str], list[tupl
                 if tuple(tokens[i:i + len(phrase_tokens)]) == phrase_tokens:
                     found.add(term)
     return found
+
+def _msgpack_map_keys(data: bytes) -> list[int]:
+    """The keys of a msgpack-encoded map, without decoding its values."""
+    unpacker = msgpack.Unpacker(strict_map_key=False)
+    unpacker.feed(data)
+    keys = []
+    for _ in range(unpacker.read_map_header()):
+        keys.append(unpacker.unpack())
+        unpacker.skip()
+    return keys
 
 def _msgpack_load(data: bytes) -> set[int] | dict[int, list[int]]:
     decoded = msgpack.loads(data, strict_map_key=False)
