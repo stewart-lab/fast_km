@@ -977,3 +977,29 @@ def test_phrase_search_matches_brute_force(temp_dir: str):
     assert loads and len(loads) == len(set(loads)), loads
     idx.close()
     _delete_temp_dir(temp_dir)
+
+
+def test_worker_functions_run_with_gc_paused():
+    import gc
+    from src.indexing.index import _gc_paused
+    seen = []
+
+    @_gc_paused
+    def worker(fail: bool):
+        seen.append(gc.isenabled())
+        if fail:
+            raise ValueError
+        return 1
+
+    assert gc.isenabled()
+    assert worker(False) == 1
+    with pytest.raises(ValueError):
+        worker(True)
+    assert seen == [False, False]
+    assert gc.isenabled()  # restored, even after an exception
+
+    # still picklable by name, so the spawned workers can be sent it
+    import pickle
+    import src.indexing.index as index_module
+    for function in (index_module._encoded_fragments, index_module._rows_without_pmids, index_module._defragmented_shard_rows):
+        assert pickle.loads(pickle.dumps(function)) is function

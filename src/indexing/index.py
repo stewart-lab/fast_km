@@ -1,4 +1,6 @@
 import os
+import gc
+import functools
 import time
 import collections
 import multiprocessing
@@ -1146,6 +1148,22 @@ class Index():
         self._idx_cursor.execute(f'''DROP TABLE IF EXISTS {fragmented_shard}''')
         self._index.commit()
 
+def _gc_paused(function):
+    """Run the function with Python's cyclic garbage collector paused. The worker functions below
+    build or decode millions of dicts, lists and sets, and the allocations keep setting off
+    collections that walk all of them. None of them can be in a reference cycle, so reference
+    counting frees them anyway and the collections find nothing."""
+    @functools.wraps(function)
+    def without_gc(*args, **kwargs):
+        was_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            return function(*args, **kwargs)
+        finally:
+            if was_enabled:
+                gc.enable()
+    return without_gc
+
 def _map_in_order(function, args_iterable, max_in_flight: int, yield_args: bool = False):
     """function(*args) for each args in order, as (args, result) if yield_args. With INDEXING_WORKERS
     > 1 the calls run in that many other processes, at most max_in_flight at a time (a few ahead of
@@ -1170,6 +1188,7 @@ def _map_in_order(function, args_iterable, max_in_flight: int, yield_args: bool 
             args, future = pending.popleft()
             yield (args, future.result()) if yield_args else future.result()
 
+@_gc_paused
 def _encoded_fragments(batch: list[tuple], doc_table: str, cached_phrase_matcher: dict[tuple[str, str], list[tuple[str, tuple[str, ...]]]] | None = None
                        ) -> tuple[list[tuple[str, list[tuple[str, bytes]]]], list[tuple[int, list[str]]]]:
     """Index a batch of document rows (pmid, pub_year, title, abstract, origin): for each fragmented
@@ -1191,6 +1210,7 @@ def _encoded_fragments(batch: list[tuple], doc_table: str, cached_phrase_matcher
         shard_to_fragments.setdefault(fragmented_shard, []).append((ngram, _msgpack_dump(data_fragment)))
     return sorted(shard_to_fragments.items()), phrase_matches
 
+@_gc_paused
 def _rows_without_pmids(index_db: str, shard: str, ngram_pmids: dict[str, set[int]]) -> list[tuple[bytes, str]]:
     """(data, uuid) for each of the shard's rows of these n-grams that holds any of the n-gram's
     PMIDs, with those PMIDs deleted. Only reads the index, so it can run in another process."""
@@ -1217,6 +1237,7 @@ def _rows_without_pmids(index_db: str, shard: str, ngram_pmids: dict[str, set[in
     conn.close()
     return rows_to_write
 
+@_gc_paused
 def _defragmented_shard_rows(index_db: str, fragmented_shard: str, max_row_bytes: int) -> list[tuple[str, str, bytes, int]]:
     """The rows (uuid, ngram, data, size) to write to a shard to merge its fragmented shard into it:
     rows that are new or replace a row with the same uuid. Only reads the index, so it can run in
