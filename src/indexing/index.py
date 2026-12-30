@@ -1,4 +1,6 @@
 import os
+import gc
+import contextlib
 import time
 import datetime
 from typing import Generator
@@ -299,20 +301,21 @@ class Index():
                     break
 
                 index_update = dict()
-                for doc_row in batch:
-                    doc = Document(pmid=doc_row[0], pub_year=doc_row[1], title=doc_row[2], abstract=doc_row[3], origin=doc_row[4])
-                    util.index_document(doc, index_update)
+                with _gc_paused():
+                    for doc_row in batch:
+                        doc = Document(pmid=doc_row[0], pub_year=doc_row[1], title=doc_row[2], abstract=doc_row[3], origin=doc_row[4])
+                        util.index_document(doc, index_update)
 
-                    # record this document and the cached phrases it contains. committed with
-                    # the batch below, so a crashed run can be resumed without losing them.
-                    # a document revised again before a resumed run is indexed twice in the same
-                    # tracking window, so its earlier version's matches are cleared first
-                    if cached_phrase_matcher:
-                        self._idx_cursor.execute('''INSERT OR IGNORE INTO query_cache_delta_docs (pmid) VALUES (?)''', (doc.pmid,))
-                        if self._idx_cursor.rowcount == 0: # already recorded in this window
-                            self._idx_cursor.execute('''DELETE FROM query_cache_delta_matches WHERE pmid = ?''', (doc.pmid,))
-                        for phrase in _find_cached_phrases(doc, cached_phrase_matcher):
-                            self._idx_cursor.execute('''INSERT OR IGNORE INTO query_cache_delta_matches (term, pmid) VALUES (?, ?)''', (phrase, doc.pmid))
+                        # record this document and the cached phrases it contains. committed with
+                        # the batch below, so a crashed run can be resumed without losing them.
+                        # a document revised again before a resumed run is indexed twice in the same
+                        # tracking window, so its earlier version's matches are cleared first
+                        if cached_phrase_matcher:
+                            self._idx_cursor.execute('''INSERT OR IGNORE INTO query_cache_delta_docs (pmid) VALUES (?)''', (doc.pmid,))
+                            if self._idx_cursor.rowcount == 0: # already recorded in this window
+                                self._idx_cursor.execute('''DELETE FROM query_cache_delta_matches WHERE pmid = ?''', (doc.pmid,))
+                            for phrase in _find_cached_phrases(doc, cached_phrase_matcher):
+                                self._idx_cursor.execute('''INSERT OR IGNORE INTO query_cache_delta_matches (term, pmid) VALUES (?, ?)''', (phrase, doc.pmid))
 
                 shard_to_ngrams = dict[str, list[str]]()
                 for ngram in index_update:
@@ -1289,6 +1292,20 @@ class Index():
         # close cursors
         fragment_cursor.close()
         shard_cursor.close()
+
+@contextlib.contextmanager
+def _gc_paused():
+    """Pause Python's cyclic garbage collector. Building a batch's index creates millions of
+    sets, dicts and lists, and each allocation burst sets off a collection that walks every
+    object built so far (about 45% of the build time on real documents). None of them can be in a
+    reference cycle, so reference counting frees them anyway and the collections find nothing."""
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if was_enabled:
+            gc.enable()
 
 def _ngram_to_shard_name(ngram: str, get_fragmented_name: bool = False) -> str:
     # sqlite has a max num tables of 2000, so if we want 2 tables per shard,
